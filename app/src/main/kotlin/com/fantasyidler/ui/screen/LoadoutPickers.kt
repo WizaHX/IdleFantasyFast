@@ -30,6 +30,7 @@ import com.fantasyidler.R
 import com.fantasyidler.data.json.EquipmentData
 import com.fantasyidler.data.json.SpellData
 import com.fantasyidler.util.GameStrings
+import com.fantasyidler.simulator.ArrowStats
 import com.fantasyidler.util.toTitleCase
 
 // ---------------------------------------------------------------------------
@@ -43,14 +44,7 @@ internal val ARROW_TIERS = listOf(
     "steel_arrow", "iron_arrow", "bronze_arrow",
 )
 
-internal val ARROW_STRENGTH_BONUS = mapOf(
-    "bronze_arrow"     to 7,
-    "iron_arrow"       to 10,
-    "steel_arrow"      to 16,
-    "mithril_arrow"    to 22,
-    "adamantite_arrow" to 31,
-    "runite_arrow"     to 49,
-)
+internal val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -135,6 +129,9 @@ internal fun SpellLoadoutPicker(
     onSpellSelected: (SpellData?) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // Unlocked spells strongest first; locked ones (disabled) sink to the bottom.
+    val sortedSpells = availableSpells
+        .sortedWith(compareBy<SpellData> { it.magicLevelRequired > magicLevel }.thenByDescending { it.maxHit })
     Text(
         text     = stringResource(R.string.label_spell),
         style    = MaterialTheme.typography.labelMedium,
@@ -166,7 +163,7 @@ internal fun SpellLoadoutPicker(
             expanded         = expanded,
             onDismissRequest = { expanded = false },
         ) {
-            availableSpells.forEach { spell ->
+            sortedSpells.forEach { spell ->
                 val locked   = spell.magicLevelRequired > magicLevel
                 val infinite = equippedWeapon?.infiniteRunes == "all" || equippedWeapon?.infiniteRunes == spell.runeType
                 val held     = inventory[spell.runeType] ?: 0
@@ -285,7 +282,7 @@ internal fun PotionLoadoutPicker(
         color    = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(vertical = 4.dp),
     )
-    val potionOptions = listOf(null) + availablePotions.keys.toList()
+    val potionOptions = listOf(null) + availablePotions.keys.sortedByDescending { potionEffects[it]?.values?.sum() ?: 0 }
     ExposedDropdownMenuBox(
         expanded         = expanded,
         onExpandedChange = { expanded = it },

@@ -212,7 +212,7 @@ class WorkerSkillsViewModel @Inject constructor(
                 xpPerItem          = r.xpPerItem,
                 skillName          = Skills.COOKING,
                 outputHealingValue = r.healingValue,
-                category           = "Food",
+                category           = if (r.healingValue > 0) "Food" else "Pet Treat",
             )
         }.sortedBy { it.levelRequired }
     }
@@ -222,7 +222,7 @@ class WorkerSkillsViewModel @Inject constructor(
             val isPlank = r.itemName == "plank" || r.itemName.endsWith("_plank")
             val isStaff = r.itemName.startsWith("staff_of_")
             // Base items with no material prefix would leak product words into the tier chips
-            val untiered = isPlank || isStaff || r.itemName == "arrow_shaft" || r.itemName == "shortbow"
+            val untiered = isStaff || r.itemName == "arrow_shaft"
             val category = when {
                 isPlank                                               -> "Plank"
                 isStaff                                               -> "Staff"
@@ -245,7 +245,11 @@ class WorkerSkillsViewModel @Inject constructor(
                 outputStrengthBonus = r.strengthBonus ?: 0,
                 outputCombatStyle   = gameData.equipment[r.itemName]?.combatStyle,
                 category            = category,
-                tier                = if (untiered) "" else tierFromKey(r.itemName),
+                tier                = when {
+                    untiered                                        -> ""
+                    r.itemName == "plank" || r.itemName == "shortbow" -> "Logs"
+                    else                                            -> tierFromKey(r.itemName)
+                },
             )
         }.sortedBy { it.levelRequired }
     }
@@ -339,7 +343,7 @@ class WorkerSkillsViewModel @Inject constructor(
                 viewModelScope.launch {
                     val inv: Map<String, Int> = json.decodeFromString(playerRepo.getOrCreatePlayer().inventory)
                     val available = gameData.logs.filter { (key, log) ->
-                        inv.containsKey(key) && log.levelRequired <= fmLevel
+                        inv.containsKey(key) && log.levelRequired <= fmLevel && key !in com.fantasyidler.data.model.ElderContent.LOGS
                     }
                     _uiState.update { it.copy(sheetSkill = SheetState.Firemaking(available)) }
                 }
@@ -476,6 +480,7 @@ class WorkerSkillsViewModel @Inject constructor(
                     qty                 = qty,
                     estimatedDurationMs = qty.toLong() * perItemMs,
                     catalystKey         = catalystKey,
+                    catalystQty         = ashCost,
                 )
             )
             if (enqueued) {
