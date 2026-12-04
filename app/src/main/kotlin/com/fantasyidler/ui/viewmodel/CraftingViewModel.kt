@@ -3,6 +3,7 @@ package com.fantasyidler.ui.viewmodel
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.fantasyidler.simulator.PetBattle
 import com.fantasyidler.R
 import com.fantasyidler.data.model.EquipSlot
 import com.fantasyidler.data.model.OwnedPet
@@ -11,6 +12,7 @@ import com.fantasyidler.data.model.QuestProgress
 import com.fantasyidler.data.model.QueuedAction
 import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.data.model.Skills
+import com.fantasyidler.repository.isleXpMult
 import com.fantasyidler.repository.BoostRepository
 import com.fantasyidler.repository.ChurchRepository
 import com.fantasyidler.repository.DailyQuestRepository
@@ -91,6 +93,10 @@ data class CraftableRecipe(
     val outputHealingValue: Int = 0,
     val outputDamage: Int = 0,
     val outputRequirements: Map<String, Int> = emptyMap(),
+    val outputRangedAttackBonus: Int = 0,
+    val outputRangedStrengthBonus: Int = 0,
+    val outputMagicAttackBonus: Int = 0,
+    val outputMagicDamageBonus: Int = 0,
     /** Broad category for filter chips (e.g. "Weapon", "Armour", "Bar", "Food"). */
     val category: String = "",
     /** Material tier for filter chips (e.g. "Bronze", "Iron", "Rune"). */
@@ -103,6 +109,14 @@ data class CraftableRecipe(
 
 private fun tierFromKey(key: String) =
     key.substringBefore('_').replaceFirstChar { it.uppercase() }
+
+/** Crafting filter category from the recipe type: jewellery, ranged or magic armour, or materials (tanning, spinning). */
+private fun craftingCategory(type: String): String = when (type) {
+    "ranged_armour" -> "Ranged Armour"
+    "magic_armour"  -> "Magic Armour"
+    "material"      -> "Material"
+    else            -> "Jewellery"
+}
 
 /** Herblore filter category, derived from the recipe key: brews, super/overload potions, or plain potions. */
 private fun herbloreCategory(key: String): String = when {
@@ -246,7 +260,8 @@ class CraftingViewModel @Inject constructor(
                 }
             } else 0L
             val xpMult = if (selectedRecipe != null) {
-                if (flags.onElderIsle) 1.0
+                // Isle payout: elder level scaling times Sapphires, no mainland boosts.
+                if (flags.onElderIsle) isleXpMult(flags.elderSkillLevels[selectedRecipe.skillName] ?: 1, flags.embeddedSigils)
                 else {
                     val boostMult = if (flags.ironman) 1.0
                                     else (if (flags.xpBoostExpiresAt > System.currentTimeMillis()) 2.0 else 1.0) * ChurchRepository.xpMultiplier(flags, blessingPrayerCapeMult(player, flags, gameData), gameData.blessings)
@@ -328,7 +343,8 @@ class CraftingViewModel @Inject constructor(
                 xpPerItem          = r.xpPerItem,
                 skillName          = Skills.COOKING,
                 outputHealingValue = r.healingValue,
-                category           = "Food",
+                // Pet treats heal nothing; they feed Pet Arena pets instead.
+                category           = if (r.healingValue > 0) "Food" else "Pet Treat",
             )
         }.sortedBy { it.levelRequired }
     }
@@ -338,7 +354,7 @@ class CraftingViewModel @Inject constructor(
             val isPlank = r.itemName == "plank" || r.itemName.endsWith("_plank")
             val isStaff = r.itemName.startsWith("staff_of_")
             // Base items with no material prefix would leak product words into the tier chips
-            val untiered = isPlank || isStaff || r.itemName == "arrow_shaft" || r.itemName == "shortbow"
+            val untiered = isStaff || r.itemName == "arrow_shaft"
             val category = when {
                 isPlank                                               -> "Plank"
                 isStaff                                               -> "Staff"
@@ -361,7 +377,11 @@ class CraftingViewModel @Inject constructor(
                 outputStrengthBonus = r.strengthBonus ?: 0,
                 outputCombatStyle   = gameData.equipment[r.itemName]?.combatStyle,
                 category            = category,
-                tier                = if (untiered) "" else tierFromKey(r.itemName),
+                tier                = when {
+                    untiered                                        -> ""
+                    r.itemName == "plank" || r.itemName == "shortbow" -> "Logs"
+                    else                                            -> tierFromKey(r.itemName)
+                },
             )
         }.sortedBy { it.levelRequired }
     }
@@ -382,9 +402,14 @@ class CraftingViewModel @Inject constructor(
                 outputStrengthBonus = equip?.strengthBonus  ?: 0,
                 outputDefenseBonus  = equip?.defenseBonus   ?: 0,
                 outputRequirements  = equip?.requirements   ?: emptyMap(),
+                outputRangedAttackBonus   = equip?.rangedAttackBonus   ?: 0,
+                outputRangedStrengthBonus = equip?.rangedStrengthBonus ?: 0,
+                outputMagicAttackBonus    = equip?.magicAttackBonus    ?: 0,
+                outputMagicDamageBonus    = equip?.magicDamageBonus    ?: 0,
                 outputCombatStyle   = equip?.combatStyle,
-                category            = "Jewellery",
-                tier                = tierFromKey(key),
+                category            = craftingCategory(r.type),
+                // Tanning and spinning have no material tier to filter by.
+                tier                = if (r.type == "material") "" else tierFromKey(key),
             )
         }.sortedBy { it.levelRequired }
     }
@@ -443,15 +468,14 @@ class CraftingViewModel @Inject constructor(
         gameData.craftDurationEfficiency(recipe.skillName, recipe.key, equipped, skillLevels, flags.heirloomXp)
 
     private fun petBoostFor(petsJson: String, skillKey: String, ironman: Boolean = false): Int {
-        if (ironman) return 0
         val pets = try {
             json.decodeFromString<List<OwnedPet>>(petsJson)
         } catch (_: Exception) {
             return 0
         }
-        return pets.sumOf { pet ->
+        return PetBattle.boostingPets(pets, ironman).sumOf { pet ->
             val pd = gameData.pets[pet.id]
-            if (pd != null && (pd.boostedSkill == skillKey || pd.boostedSkill == "all")) pd.boostPercent else 0
+            if (pd != null && (pd.boostedSkill == skillKey || pd.boostedSkill == "all")) PetBattle.boostPercent(pd.boostPercent, pet.xp) else 0
         }
     }
 
@@ -502,13 +526,14 @@ class CraftingViewModel @Inject constructor(
                 val totalOutput = qty * recipe.outputQty
                 val xpQueueMult = if (isElder) 1.0 else (if (flags.ironman) 1.0 else (if (flags.xpBoostExpiresAt > System.currentTimeMillis()) 2.0 else 1.0) * ChurchRepository.xpMultiplier(flags, blessingPrayerCapeMult(player, flags, gameData), gameData.blessings))
                 val queuePetPct = if (isElder) 0 else petBoostFor(player.pets, recipe.skillName, flags.ironman)
+                val isleMult = if (isElder) isleXpMult(flags.elderSkillLevels[recipe.skillName] ?: 1, flags.embeddedSigils) else 1.0
                 val action = QueuedAction(
                     skillName           = recipe.skillName,
                     activityKey         = recipe.key,
                     skillDisplayName    = recipe.skillName.replaceFirstChar { it.uppercase() },
                     qty                 = qty,
                     outputQty           = if (totalOutput != qty) totalOutput else 0,
-                    estimatedXpGain     = (qty * recipe.xpPerItem * xpQueueMult * toolEff * (1.0 + queuePetPct / 100.0)).toLong(),
+                    estimatedXpGain     = (qty * recipe.xpPerItem * xpQueueMult * toolEff * (1.0 + queuePetPct / 100.0) * isleMult).toLong(),
                     estimatedDurationMs = qty.toLong() * perItemMs,
                     xpBoostMultAtQueue  = xpQueueMult,
                     catalystKey         = ashKey,

@@ -1,5 +1,7 @@
 package com.fantasyidler.ui.viewmodel
 
+import com.fantasyidler.simulator.ArrowStats
+import com.fantasyidler.simulator.PetBattle
 import com.fantasyidler.util.withAppLocale
 
 import android.content.Context
@@ -139,14 +141,7 @@ class TowerViewModel @Inject constructor(
             "runite_arrow", "adamantite_arrow", "mithril_arrow",
             "steel_arrow", "iron_arrow", "bronze_arrow",
         )
-        private val ARROW_STRENGTH_BONUS = mapOf(
-            "bronze_arrow"     to 7,
-            "iron_arrow"       to 10,
-            "steel_arrow"      to 16,
-            "mithril_arrow"    to 22,
-            "adamantite_arrow" to 31,
-            "runite_arrow"     to 49,
-        )
+        private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 
 
         val MILESTONES: List<TowerMilestone> = listOf(
@@ -222,8 +217,8 @@ class TowerViewModel @Inject constructor(
                 equippedWeapons     = equippedWeapons,
                 selectedWeaponSlot  = extra.selectedWeaponSlot ?: flags.activeWeaponSlot,
                 selectedArrowKey    = extra.selectedArrowKey ?: flags.equippedArrows,
-                selectedSpell       = extra.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] },
-                availableSpells     = gameData.spells.values.filter { it.magicLevelRequired <= magicLevel }.sortedBy { it.magicLevelRequired },
+                selectedSpell       = resolveSpell(extra.selectedSpell, flags, magicLevel),
+                availableSpells     = gameData.spells.values.toList(),
                 magicLevel          = magicLevel,
                 inventory           = inventory,
                 selectedPotionKey   = extra.selectedPotionKey ?: flags.activePotionKey?.takeIf { (inventory[it] ?: 0) > 0 },
@@ -246,11 +241,10 @@ class TowerViewModel @Inject constructor(
         TowerScaling.scaledEnemies(floor, gameData.enemies)
 
     private fun petBoostFor(petsJson: String, ironman: Boolean = false): Int {
-        if (ironman) return 0
         val pets = try { json.decodeFromString<List<OwnedPet>>(petsJson) } catch (_: Exception) { return 0 }
-        return pets.sumOf { pet ->
+        return PetBattle.boostingPets(pets, ironman).sumOf { pet ->
             val pd = gameData.pets[pet.id]
-            if (pd != null && (pd.boostedSkill == "combat" || pd.boostedSkill == "all")) pd.boostPercent else 0
+            if (pd != null && (pd.boostedSkill == "combat" || pd.boostedSkill == "all")) PetBattle.boostPercent(pd.boostPercent, pet.xp) else 0
         }
     }
 
@@ -335,7 +329,7 @@ class TowerViewModel @Inject constructor(
                     EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.magicDamageBonus ?: 0 } + (weapon?.magicDamageBonus ?: 0)
                 } else 0
 
-                val selectedSpell = _extra.value.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] }
+                val selectedSpell = resolveSpell(_extra.value.selectedSpell, flags, levels[Skills.MAGIC] ?: 1)
                 val preferredArrow  = (_extra.value.selectedArrowKey ?: flags.equippedArrows)?.takeIf { (inventory[it] ?: 0) > 0 }
 
                 val potionKey     = _extra.value.selectedPotionKey
@@ -451,6 +445,13 @@ class TowerViewModel @Inject constructor(
         }
     }
 
+    /**
+     * The in-memory pick, unless it's above [magicLevel] (a Magic prestige since it was picked) —
+     * then the saved spell, which prestige already downgraded.
+     */
+    private fun resolveSpell(picked: SpellData?, flags: PlayerFlags, magicLevel: Int): SpellData? =
+        picked?.takeIf { it.magicLevelRequired <= magicLevel } ?: flags.activeSpell?.let { gameData.spells[it] }
+
     fun selectSpell(spell: SpellData?) {
         _extra.update { it.copy(selectedSpell = spell) }
         viewModelScope.launch {
@@ -494,6 +495,7 @@ class TowerViewModel @Inject constructor(
             val grantXp = isSkillSessionStillEligible(session, currentLevels, gameData)
 
             val playerDied = frames.any { it.died }
+            playerRepo.recordHiddenSessionStats(session, frames)
 
             val totalXpPerSkill = mutableMapOf<String, Long>()
             val allItems        = mutableMapOf<String, Int>()

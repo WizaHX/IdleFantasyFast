@@ -1,5 +1,7 @@
 package com.fantasyidler.ui.viewmodel
 
+import com.fantasyidler.simulator.ArrowStats
+import com.fantasyidler.simulator.PetBattle
 import com.fantasyidler.util.withAppLocale
 
 import android.content.Context
@@ -8,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.fantasyidler.R
 import com.fantasyidler.data.json.BossData
 import com.fantasyidler.data.json.MercenaryData
+import com.fantasyidler.repository.isleFramesXp
 import com.fantasyidler.repository.MercenaryRepository
 import com.fantasyidler.repository.MercHireResult
 import com.fantasyidler.data.json.DungeonData
@@ -15,6 +18,7 @@ import com.fantasyidler.data.json.EnemyData
 import com.fantasyidler.data.json.EquipmentData
 import com.fantasyidler.data.json.SpellData
 import com.fantasyidler.data.model.EquipSlot
+import com.fantasyidler.data.model.MainStory
 import com.fantasyidler.data.model.DungeonRunStats
 import com.fantasyidler.data.model.OwnedPet
 import com.fantasyidler.data.model.Player
@@ -48,7 +52,6 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -131,6 +134,8 @@ data class CombatUiState(
     val monumentComplete: Boolean = false,
     /** True once the town Dock has been built (unlocks the Voyage / Elder Isle path). */
     val dockBuilt: Boolean = false,
+    /** Main story reached the Kur'zul chapter, so the story boss is listed. */
+    val storyBossUnlocked: Boolean = false,
     /** Player total level across all Skills.ALL, used to gate dock-side bosses. */
     val totalLevel: Int = 0,
     /** True when the player is currently sailed to the Elder Isle. */
@@ -231,17 +236,6 @@ class CombatViewModel @Inject constructor(
     private var lastSimFingerprint = ""
 
     init {
-        // AlarmManager delivery can be deferred by Doze; while the app is open this
-        // ticker ends overdue sessions on time regardless of the alarm.
-        viewModelScope.launch {
-            while (true) {
-                try { sessionRepo.completeOverdueSessions(queuedSessionStarter) } catch (_: Exception) {}
-                delay(1_000L)
-            }
-        }
-    }
-
-    init {
         viewModelScope.launch {
             // Refresh on session events too: the backlog changes without touching
             // the player row (collect deletes sessions, completion grows pending).
@@ -335,7 +329,7 @@ class CombatViewModel @Inject constructor(
                 "magic" -> Skills.MAGIC
                 else -> Skills.ATTACK
             }
-            val spell = extra.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] }
+            val spell = resolveSpell(extra.selectedSpell, flags, levels[Skills.MAGIC] ?: 1)
             val skillLevels = playerRepo.getSkillLevels()
             extra.copy(
                 isLoading               = false,
@@ -392,7 +386,7 @@ class CombatViewModel @Inject constructor(
                 towerBestFloor          = flags.towerBestFloor,
                 showSessionEndTime      = flags.showSessionEndTime,
                 bossKillCounts          = flags.enemyKills,
-                selectedSpell           = extra.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] },
+                selectedSpell           = spell,
                 selectedPotionKey       = extra.selectedPotionKey ?: flags.activePotionKey?.takeIf { (inventory[it] ?: 0) > 0 },
                 activeBossRepeatIndex   = flags.activeBossRepeatIndex,
                 activeBossRepeatTotal   = flags.activeBossRepeatTotal,
@@ -401,6 +395,7 @@ class CombatViewModel @Inject constructor(
                 bossFullCoinKillsLeft   = playerRepo.bossFullCoinKillsLeft(flags, extra.selectedBoss?.id ?: ""),
                 monumentComplete        = flags.monumentTier >= 5,
                 dockBuilt               = (flags.townBuildingTiers["dock"] ?: 0) >= 1,
+                storyBossUnlocked       = MainStory.storyBossUnlocked(flags.storyStarted, flags.storyChapter),
                 totalLevel              = Skills.ALL.sumOf { levels[it] ?: 1 },
                 onElderIsle             = flags.onElderIsle,
                 hasFullElderSet         = ELDER_PIECE_KEYS.all { (inventory[it] ?: 0) >= 1 },
@@ -414,9 +409,9 @@ class CombatViewModel @Inject constructor(
     // Re-read per access, not lazy: the ViewModel outlives a seasonal event switch while
     // the app stays open, and a cached list kept serving the old event's dungeon (issue #1651).
     fun dungeonList(onElderIsle: Boolean = false): List<DungeonData> {
-        val activeEventId = seasonalEventRepo.activeEvent()?.id
+        val activeSeries = seasonalEventRepo.activeEvent()?.series
         return gameData.dungeons.values
-            .filter { it.eventKey == null || it.eventKey == activeEventId }
+            .filter { it.eventKey == null || it.eventKey == activeSeries }
             .filter { (it.name in ELDER_DUNGEON_KEYS) == onElderIsle }
             .sortedBy { it.recommendedLevel }
     }
@@ -425,13 +420,14 @@ class CombatViewModel @Inject constructor(
     val dungeonList: List<DungeonData> get() = dungeonList(onElderIsle = false)
 
     /** Monument-gated bosses appear only once the Eternal Flame is lit, so this reads flags per call. */
-    fun bossList(monumentComplete: Boolean, dockBuilt: Boolean = false, totalLevel: Int = 0, onElderIsle: Boolean = false, hasFullElderSet: Boolean = false): List<BossData> {
-        val activeEventId = seasonalEventRepo.activeEvent()?.id
+    fun bossList(monumentComplete: Boolean, dockBuilt: Boolean = false, totalLevel: Int = 0, onElderIsle: Boolean = false, hasFullElderSet: Boolean = false, storyBossUnlocked: Boolean = false): List<BossData> {
+        val activeSeries = seasonalEventRepo.activeEvent()?.series
         return gameData.bosses.values
             .filter { !it.raid }
-            .filter { it.eventKey == null || it.eventKey == activeEventId }
+            .filter { it.eventKey == null || it.eventKey == activeSeries }
             .filter { !it.requiresMonument || monumentComplete }
             .filter { !it.requiresDock || dockBuilt }
+            .filter { !it.requiresStory || storyBossUnlocked }
             .filter { it.totalLevelRequired == 0 || totalLevel >= it.totalLevelRequired }
             .filter { (it.id in ELDER_BOSS_KEYS) == onElderIsle }
             .sortedBy { it.combatLevelRequired }
@@ -513,6 +509,9 @@ class CombatViewModel @Inject constructor(
         }
     }
 
+    private fun resolveSpell(picked: SpellData?, flags: PlayerFlags, magicLevel: Int): SpellData? =
+        picked?.takeIf { it.magicLevelRequired <= magicLevel } ?: flags.activeSpell?.let { gameData.spells[it] }
+
     fun selectSpell(spell: SpellData?) {
         _extra.update { it.copy(selectedSpell = spell) }
         viewModelScope.launch {
@@ -593,7 +592,7 @@ class CombatViewModel @Inject constructor(
                 // Falls back to the remembered spell/potion the same way the picker's displayed
                 // selection does (see uiState combine block) -- otherwise the picker shows a
                 // remembered choice as selected while starting silently ignores it (issue #1186).
-                val queuedSpell = _extra.value.selectedSpell ?: dungeonFlags.activeSpell?.let { gameData.spells[it] }
+                val queuedSpell = resolveSpell(_extra.value.selectedSpell, dungeonFlags, queuedLevels[Skills.MAGIC] ?: 1)
                 val queuedPotionKey = _extra.value.selectedPotionKey ?: dungeonFlags.activePotionKey?.takeIf { (inventory[it] ?: 0) > 0 }
                 val previewXp = estimateDungeonPreviewXp(
                     gameData      = gameData,
@@ -703,7 +702,7 @@ class CombatViewModel @Inject constructor(
 
                 // Magic: validate spell selection and level. Falls back to the remembered spell,
                 // same as the picker's displayed selection (issue #1186).
-                val selectedSpell = _extra.value.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] }
+                val selectedSpell = resolveSpell(_extra.value.selectedSpell, flags, levels[Skills.MAGIC] ?: 1)
                 if (combatStyle == "magic") {
                     if (selectedSpell == null) {
                         _extra.update {
@@ -738,7 +737,7 @@ class CombatViewModel @Inject constructor(
                     else ARROW_TIERS.filter { (inventory[it] ?: 0) > 0 }
                 val availableArrows = orderedArrowKeys.associateWith { inventory[it] ?: 0 }
 
-                // Runes: determine key and cost for simulator tracking; consumed upfront below
+                // Runes: determine key and cost for simulator tracking; consumed from frames at collect
                 val staffCoversRune = combatStyle == "magic" && selectedSpell != null && (weapon?.infiniteRunes == "all" || weapon?.infiniteRunes == selectedSpell.runeType)
                 val simulatorRuneKey  = if (combatStyle == "magic" && selectedSpell != null && !staffCoversRune) selectedSpell.runeType else null
                 val simulatorRuneCost = selectedSpell?.runeCost ?: 1
@@ -750,6 +749,14 @@ class CombatViewModel @Inject constructor(
                     playerRepo.consumeItems(mapOf(potionKey to 1))
                     boostRepo.boostedPotionEffects(flags, gameData.potionEffects[potionKey] ?: emptyMap())
                 } else emptyMap()
+
+                // Issue #2066: on the isle duration uses elder Agility only;
+                // mainland floor/Chronos are neutralized like the queued path.
+                val isElderDirect = flags.onElderIsle
+                val elderAgilityDirect = flags.elderSkillLevels[Skills.AGILITY] ?: 1
+                val mainlandAgilityDirect = mainlandLevels[Skills.AGILITY] ?: 1
+                val mainlandFloorDirect = boostRepo.sessionFloorReductionMin(flags)
+                val mainlandChronosDirect = townRepo.playerSessionDurationMultiplier(flags)
 
                 val result = CombatSimulator.simulateDungeon(
                     dungeon             = dungeon,
@@ -766,8 +773,8 @@ class CombatViewModel @Inject constructor(
                     playerMagic         = (levels[Skills.MAGIC]     ?: 1) + boostRepo.combatStatBonus(Skills.MAGIC, flags, levels[Skills.MAGIC] ?: 1),
                     rangedGearStrengthBonus = totalRangedStrBonus,
                     spellMaxHit         = (selectedSpell?.maxHit ?: 0) + totalMagicDmgBonus,
-                    agilityLevel        = levels[Skills.AGILITY]   ?: 1,
-                    floorReductionMin     = boostRepo.sessionFloorReductionMin(flags),
+                    agilityLevel        = if (isElderDirect) 1 else mainlandAgilityDirect,
+                    floorReductionMin     = if (isElderDirect) 0.0 else mainlandFloorDirect,
                     petBoostPct         = petBoostFor(player.pets, flags.ironman),
                     equippedFood        = availableFood,
                     foodHealValues      = foodHealValues,
@@ -780,7 +787,7 @@ class CombatViewModel @Inject constructor(
                     attackSpeedSec      = weapon?.attackSpeed ?: CombatSimulator.BASE_ATTACK_SPEED_SEC,
                     eatThresholdPct     = flags.foodEatThresholdPct,
                     foodEatOrder        = flags.foodEatOrder,
-                    chronosMultiplier   = townRepo.playerSessionDurationMultiplier(flags),
+                    chronosMultiplier   = if (isElderDirect) 1.0f else mainlandChronosDirect,
                     doubleHitChance     = boostRepo.doubleHitChance(flags),
                     secondChance        = boostRepo.secondChanceActive(flags),
                 )
@@ -789,12 +796,19 @@ class CombatViewModel @Inject constructor(
                     json.serializersModule.serializer<List<SessionFrame>>(),
                     result.frames,
                 )
-                val alarmOffsetMs = CombatSimulator.deathAlarmOffsetMs(result.frames, result.durationMs / 60L)
+                val effectiveDurationMs = directDungeonDurationMs(
+                    isElder = isElderDirect,
+                    elderAgility = elderAgilityDirect,
+                    mainlandAgility = mainlandAgilityDirect,
+                    floorReductionMin = mainlandFloorDirect,
+                    chronosMultiplier = mainlandChronosDirect,
+                )
+                val alarmOffsetMs = CombatSimulator.deathAlarmOffsetMs(result.frames, effectiveDurationMs / 60L)
                 sessionRepo.startSession(
                     skillName        = "combat",
                     activityKey      = dungeonKey,
                     frames           = framesJson,
-                    durationMs       = result.durationMs,
+                    durationMs       = effectiveDurationMs,
                     skillDisplayName = GameStrings.dungeonName(context, dungeonKey),
                     alarmOffsetMs    = alarmOffsetMs,
                     weaponSlot       = activeWeaponSlot,
@@ -811,6 +825,7 @@ class CombatViewModel @Inject constructor(
                         potionKey        = potionKey,
                         weaponSlot       = activeWeaponSlot,
                         repeatCount      = repeatCount,
+                        isElderSession   = flags.onElderIsle,
                     )
                     playerRepo.updateFlags(playerRepo.getFlags().copy(
                         activeDungeonRepeatIndex    = 1,
@@ -848,10 +863,11 @@ class CombatViewModel @Inject constructor(
                 // Falls back to the remembered spell/potion the same way the picker's displayed
                 // selection does (see uiState combine block) -- otherwise the picker shows a
                 // remembered choice as selected while starting silently ignores it (issue #1186).
-                val bossQueuedSpell = _extra.value.selectedSpell ?: queuedFlags.activeSpell?.let { gameData.spells[it] }
+                val bossMainlandLevels: Map<String, Int> = json.decodeFromString(queuedPlayer.skillLevels)
+                val bossQueuedLevels = if (queuedFlags.onElderIsle) bossMainlandLevels.mapValues { queuedFlags.elderSkillLevels[it.key] ?: 1 } else bossMainlandLevels
+                val bossQueuedSpell = resolveSpell(_extra.value.selectedSpell, queuedFlags, bossQueuedLevels[Skills.MAGIC] ?: 1)
                 val bossQueuedWeapon = queuedEquipped[bossWeaponSlot]?.let { gameData.equipment[it] }
                 val bossQueuedPotionKey = _extra.value.selectedPotionKey ?: queuedFlags.activePotionKey?.takeIf { (queuedInventory[it] ?: 0) > 0 }
-                val bossQueuedLevels: Map<String, Int> = json.decodeFromString(queuedPlayer.skillLevels)
                 val bossPreviewXp = estimateBossPreviewXp(
                     bossKey       = bossKey,
                     weaponSlot    = bossWeaponSlot,
@@ -941,7 +957,7 @@ class CombatViewModel @Inject constructor(
                     EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.magicDamageBonus ?: 0 } + (bossWeapon?.magicDamageBonus ?: 0)
                 } else 0
                 // Falls back to the remembered spell, same as the picker's displayed selection (issue #1186).
-                val selectedSpell = _extra.value.selectedSpell ?: flags.activeSpell?.let { gameData.spells[it] }
+                val selectedSpell = resolveSpell(_extra.value.selectedSpell, flags, levels[Skills.MAGIC] ?: 1)
                 if (combatStyle == "magic" && selectedSpell == null) {
                     _extra.update { it.copy(snackbarMessage = "Select a spell before entering.", startingSession = false) }
                     return@launch
@@ -1006,8 +1022,19 @@ class CombatViewModel @Inject constructor(
                     json.serializersModule.serializer<List<SessionFrame>>(),
                     bossFrames,
                 )
-                val agilityLevel   = levels[Skills.AGILITY] ?: 1
-                val frameMs        = SkillSimulator.sessionDurationMs(agilityLevel, boostRepo.sessionFloorReductionMin(flags), townRepo.playerSessionDurationMultiplier(flags)) / 60L
+                // Issue #2066: on the isle boss frames use elder Agility only.
+                val isElderBossDirect = flags.onElderIsle
+                val elderAgilityBossDirect = flags.elderSkillLevels[Skills.AGILITY] ?: 1
+                val mainlandAgilityBossDirect = mainlandLevels[Skills.AGILITY] ?: 1
+                val mainlandFloorBossDirect = boostRepo.sessionFloorReductionMin(flags)
+                val mainlandChronosBossDirect = townRepo.playerSessionDurationMultiplier(flags)
+                val frameMs = directBossFrameMs(
+                    isElder = isElderBossDirect,
+                    elderAgility = elderAgilityBossDirect,
+                    mainlandAgility = mainlandAgilityBossDirect,
+                    floorReductionMin = mainlandFloorBossDirect,
+                    chronosMultiplier = mainlandChronosBossDirect,
+                )
                 val bossDurationMs = boss.durationMinutes * frameMs
                 sessionRepo.startSession(
                     skillName        = "boss",
@@ -1032,6 +1059,7 @@ class CombatViewModel @Inject constructor(
                         potionKey        = potionKey,
                         weaponSlot       = activeWeaponSlot,
                         repeatCount      = repeatCount,
+                        isElderSession   = flags.onElderIsle,
                     )
                     playerRepo.updateFlags(playerRepo.getFlags().copy(
                         activeBossRepeatIndex    = 1,
@@ -1064,7 +1092,7 @@ class CombatViewModel @Inject constructor(
     }
 
     /**
-     * Consumes arrows actually fired so far (frames are pre-simulated, so nothing is deducted
+     * Consumes arrows fired and runes cast so far (frames are pre-simulated, so nothing is deducted
      * until abandon/collect time) and deletes the session. Shared by [abandonSession] and
      * [prestigeSkill] — prestiging a combat skill mid-fight must abandon the same way a manual
      * abandon does, or the fight keeps running against stats that no longer match its frames
@@ -1077,10 +1105,13 @@ class CombatViewModel @Inject constructor(
         val elapsed = System.currentTimeMillis() - session.startedAt
         val framesElapsed = (elapsed / perFrameMs).toInt().coerceIn(0, frames.size)
         val arrowsUsed = mutableMapOf<String, Int>()
+        val runesUsed  = mutableMapOf<String, Int>()
         for (frame in frames.take(framesElapsed)) {
             for ((arrow, qty) in frame.arrowsConsumed) arrowsUsed[arrow] = (arrowsUsed[arrow] ?: 0) + qty
+            for ((rune,  qty) in frame.runesConsumed)  runesUsed[rune]   = (runesUsed[rune] ?: 0) + qty
         }
         if (arrowsUsed.isNotEmpty()) playerRepo.consumeItems(arrowsUsed)
+        if (runesUsed.isNotEmpty())  playerRepo.consumeItems(runesUsed)
         sessionRepo.abandonSession(session.sessionId)
         if (session.skillName == "boss") playerRepo.clearActiveBossRepeat()
         if (session.skillName == "combat") playerRepo.clearActiveDungeonRepeat()
@@ -1107,6 +1138,9 @@ class CombatViewModel @Inject constructor(
                 if (action.coinRefund > 0) playerRepo.addCoins(action.coinRefund)
                 playerSessionMaterials(action.skillName, action.activityKey, action.qty, gameData)
                     ?.let { playerRepo.addItems(it) }
+                if (action.catalystKey != null && action.catalystQty > 0) {
+                    playerRepo.addItem(action.catalystKey, action.catalystQty)
+                }
             }
             playerRepo.prestigeSkill(skillName)
             // The repository resets flags.activeSpell if it now outlevels the player; drop the
@@ -1146,89 +1180,119 @@ class CombatViewModel @Inject constructor(
         // Pending-aware remainder so badges refresh when the backlog changes.
         val remaining = FoodReservation.remaining(flags.equippedFood.keys.associateWith { inventory[it] ?: 0 }, pending)
         val foodQtys  = flags.equippedFood.keys.sorted().joinToString(",") { "$it=${remaining[it] ?: 0}" }
-        val combatLevels = listOf(
+        val ratedSkills = listOf(
             Skills.ATTACK, Skills.STRENGTH, Skills.DEFENSE,
             Skills.HITPOINTS, Skills.RANGED, Skills.MAGIC, Skills.AGILITY,
-        ).joinToString(",") { "${it}=${levels[it] ?: 1}" }
-        return "$combatLevels|${player.equipped}|${flags.equippedFood}|$foodQtys|${flags.prestigeNodes},${flags.characterRace}|${flags.activeWeaponSlot}|${flags.activeSpell}|${flags.activeBlessingKey}|${flags.activeBlessingExpiresAt}"
+        )
+        val combatLevels = ratedSkills.joinToString(",") { "${it}=${levels[it] ?: 1}" }
+        val elderCombatLevels = ratedSkills.joinToString(",") { "${it}=${flags.elderSkillLevels[it] ?: 1}" }
+        return "$combatLevels|$elderCombatLevels|${player.equipped}|${flags.equippedFood}|$foodQtys|${flags.prestigeNodes},${flags.characterRace}|${flags.activeWeaponSlot}|${flags.activeSpell}|${flags.activeBlessingKey}|${flags.activeBlessingExpiresAt}"
     }
 
+    /** Gear and stats a rating run fights with, resolved on one location's levels. */
+    private class RatingLoadout(
+        val weapon: EquipmentData?,
+        val combatStyle: String,
+        val totalAtk: Int,
+        val totalStr: Int,
+        val atk: Int,
+        val str: Int,
+        val def: Int,
+        val hp: Int,
+        val rng: Int,
+        val mgc: Int,
+        val spellMaxHit: Int,
+    )
+
     private fun simulateAllDungeons(player: Player, pending: Map<String, Int> = emptyMap()): Map<String, CombatSimulator.SurvivalRating> {
-        val levels    = try { json.decodeFromString<Map<String, Int>>(player.skillLevels) } catch (_: Exception) { emptyMap() }
+        val mainlandLevels = try { json.decodeFromString<Map<String, Int>>(player.skillLevels) } catch (_: Exception) { emptyMap() }
         val equipped  = try { json.decodeFromString<Map<String, String?>>(player.equipped) } catch (_: Exception) { emptyMap() }
         val flags     = try { json.decodeFromString<PlayerFlags>(player.flags) } catch (_: Exception) { PlayerFlags() }
         val inventory = try { json.decodeFromString<Map<String, Int>>(player.inventory) } catch (_: Exception) { emptyMap() }
-        val equipMap = HeirloomStats.resolveAll(gameData.equipment, levels, flags.heirloomXp)
 
         val activeWeaponSlot = flags.activeWeaponSlot
             ?: EquipSlot.WEAPON_SLOTS.firstOrNull { equipped[it] != null }
             ?: EquipSlot.WEAPON_ATK
-        val weapon       = equipped[activeWeaponSlot]?.let { equipMap[it] }
-        val combatStyle  = when (weapon?.combatStyle) {
-            "ranged" -> "ranged"; "magic" -> "magic"; "strength" -> "strength"; else -> "attack"
-        }
+        val activeSpell = flags.activeSpell?.let { gameData.spells[it] }
 
-        val armorAtk = EquipSlot.ARMOR_SLOTS.sumOf { slot ->
-            val eq = equipMap[equipped[slot]] ?: return@sumOf 0
-            eq.attackBonus + when (combatStyle) {
-                "ranged" -> eq.rangedAttackBonus ?: 0; "magic" -> eq.magicAttackBonus ?: 0; else -> 0
+        fun loadoutFor(levels: Map<String, Int>): RatingLoadout {
+            val equipMap = HeirloomStats.resolveAll(gameData.equipment, levels, flags.heirloomXp)
+            val weapon       = equipped[activeWeaponSlot]?.let { equipMap[it] }
+            val combatStyle  = when (weapon?.combatStyle) {
+                "ranged" -> "ranged"; "magic" -> "magic"; "strength" -> "strength"; else -> "attack"
             }
-        }
-        val armorStr = when (combatStyle) {
-            "ranged" -> EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.rangedStrengthBonus ?: 0 }
-            else     -> EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.strengthBonus ?: 0 }
-        }
-        val armorDef = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.defenseBonus ?: 0 }
 
-        val totalAtk = armorAtk + (weapon?.attackBonus ?: 0) + when (combatStyle) {
-            "ranged" -> weapon?.rangedAttackBonus ?: 0; "magic" -> weapon?.magicAttackBonus ?: 0; else -> 0
+            val armorAtk = EquipSlot.ARMOR_SLOTS.sumOf { slot ->
+                val eq = equipMap[equipped[slot]] ?: return@sumOf 0
+                eq.attackBonus + when (combatStyle) {
+                    "ranged" -> eq.rangedAttackBonus ?: 0; "magic" -> eq.magicAttackBonus ?: 0; else -> 0
+                }
+            }
+            val armorStr = when (combatStyle) {
+                "ranged" -> EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.rangedStrengthBonus ?: 0 }
+                else     -> EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.strengthBonus ?: 0 }
+            }
+            val armorDef = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.defenseBonus ?: 0 }
+
+            val totalAtk = armorAtk + (weapon?.attackBonus ?: 0) + when (combatStyle) {
+                "ranged" -> weapon?.rangedAttackBonus ?: 0; "magic" -> weapon?.magicAttackBonus ?: 0; else -> 0
+            }
+            val totalStr = armorStr + when (combatStyle) {
+                "ranged" -> weapon?.rangedStrengthBonus ?: 0; else -> weapon?.strengthBonus ?: 0
+            }
+            val totalDef = armorDef + (weapon?.defenseBonus ?: 0)
+
+            return RatingLoadout(
+                weapon      = weapon,
+                combatStyle = combatStyle,
+                totalAtk    = totalAtk,
+                totalStr    = totalStr,
+                atk = (levels[Skills.ATTACK]    ?: 1) + boostRepo.combatStatBonus(Skills.ATTACK, flags, levels[Skills.ATTACK] ?: 1),
+                str = (levels[Skills.STRENGTH]  ?: 1) + boostRepo.combatStatBonus(Skills.STRENGTH, flags, levels[Skills.STRENGTH] ?: 1),
+                def = (levels[Skills.DEFENSE]   ?: 1) + totalDef + boostRepo.combatStatBonus(Skills.DEFENSE, flags, levels[Skills.DEFENSE] ?: 1),
+                hp  = (levels[Skills.HITPOINTS] ?: 1) + boostRepo.combatStatBonus(Skills.HITPOINTS, flags, levels[Skills.HITPOINTS] ?: 1) + flags.towerHpBonus,
+                rng = (levels[Skills.RANGED]    ?: 1) + boostRepo.combatStatBonus(Skills.RANGED, flags, levels[Skills.RANGED] ?: 1),
+                mgc = (levels[Skills.MAGIC]     ?: 1) + boostRepo.combatStatBonus(Skills.MAGIC, flags, levels[Skills.MAGIC] ?: 1),
+                spellMaxHit = if (combatStyle == "magic") activeSpell?.maxHit ?: 0 else 0,
+            )
         }
-        val totalStr = armorStr + when (combatStyle) {
-            "ranged" -> weapon?.rangedStrengthBonus ?: 0; else -> weapon?.strengthBonus ?: 0
-        }
-        val totalDef = armorDef + (weapon?.defenseBonus ?: 0)
+        val mainland = loadoutFor(mainlandLevels)
+        // Isle fights run on isle levels, and heirloom gear scales with the wielder's level, so
+        // the same equipped gear is rated the way a real isle start would resolve it.
+        val isle = loadoutFor(mainlandLevels.mapValues { flags.elderSkillLevels[it.key] ?: 1 })
 
         val availableArrows = ARROW_TIERS.filter { (inventory[it] ?: 0) > 0 }.associate { it to (inventory[it] ?: 0) }
 
-        val activeSpell = flags.activeSpell?.let { gameData.spells[it] }
-        val spellMaxHit = if (combatStyle == "magic") activeSpell?.maxHit ?: 0 else 0
-
         // Pending-aware estimate input (issue #1960): same source as real starts.
         val foodQtys = FoodReservation.available(inventory, flags.equippedFood.keys, pending)
-
-        val atk     = (levels[Skills.ATTACK]    ?: 1) + boostRepo.combatStatBonus(Skills.ATTACK, flags, levels[Skills.ATTACK] ?: 1)
-        val str     = (levels[Skills.STRENGTH]  ?: 1) + boostRepo.combatStatBonus(Skills.STRENGTH, flags, levels[Skills.STRENGTH] ?: 1)
-        val def     = (levels[Skills.DEFENSE]   ?: 1) + totalDef + boostRepo.combatStatBonus(Skills.DEFENSE, flags, levels[Skills.DEFENSE] ?: 1)
-        val hp      = (levels[Skills.HITPOINTS] ?: 1) + boostRepo.combatStatBonus(Skills.HITPOINTS, flags, levels[Skills.HITPOINTS] ?: 1) + flags.towerHpBonus
-        val rng     = (levels[Skills.RANGED]    ?: 1) + boostRepo.combatStatBonus(Skills.RANGED, flags, levels[Skills.RANGED] ?: 1)
-        val mgc     = (levels[Skills.MAGIC]     ?: 1) + boostRepo.combatStatBonus(Skills.MAGIC, flags, levels[Skills.MAGIC] ?: 1)
-        val agility = levels[Skills.AGILITY]    ?: 1
+        val agility = mainlandLevels[Skills.AGILITY] ?: 1
 
         return gameData.dungeons.mapValues { (_, dungeon) ->
+            val lo = if (dungeon.name in ELDER_DUNGEON_KEYS) isle else mainland
             var survived = 0
             repeat(SURVIVAL_SIM_RUNS) {
                 val result = CombatSimulator.simulateDungeon(
                     dungeon             = dungeon,
                     enemies             = gameData.enemies,
-                    playerAttack        = atk,
-                    playerStrength      = str,
-                    playerDefence       = def,
+                    playerAttack        = lo.atk,
+                    playerStrength      = lo.str,
+                    playerDefence       = lo.def,
                     blessingDefBonus    = ChurchRepository.defBonus(flags, blessingPrayerCapeMult(flags, equipped, inventory.keys, gameData), gameData.blessings),
-                    playerHp            = hp,
-                    weaponAttackBonus   = totalAtk,
-                    weaponStrengthBonus = totalStr,
-                    combatStyle         = combatStyle,
-                    playerRanged        = rng,
-                    playerMagic         = mgc,
-                    rangedGearStrengthBonus = if (combatStyle == "ranged") totalStr else 0,
-                    spellMaxHit         = spellMaxHit,
+                    playerHp            = lo.hp,
+                    weaponAttackBonus   = lo.totalAtk,
+                    weaponStrengthBonus = lo.totalStr,
+                    combatStyle         = lo.combatStyle,
+                    playerRanged        = lo.rng,
+                    playerMagic         = lo.mgc,
+                    rangedGearStrengthBonus = if (lo.combatStyle == "ranged") lo.totalStr else 0,
+                    spellMaxHit         = lo.spellMaxHit,
                     agilityLevel        = agility,
                     floorReductionMin     = boostRepo.sessionFloorReductionMin(flags),
                     equippedFood        = foodQtys,
                     foodHealValues      = gameData.foodHealValues,
                     availableArrows     = availableArrows,
                     arrowStrengthBonuses = ARROW_STRENGTH_BONUS,
-                    attackSpeedSec      = weapon?.attackSpeed ?: CombatSimulator.BASE_ATTACK_SPEED_SEC,
+                    attackSpeedSec      = lo.weapon?.attackSpeed ?: CombatSimulator.BASE_ATTACK_SPEED_SEC,
                     eatThresholdPct     = flags.foodEatThresholdPct,
                     foodEatOrder        = flags.foodEatOrder,
                     chronosMultiplier   = townRepo.playerSessionDurationMultiplier(flags),
@@ -1258,24 +1322,16 @@ class CombatViewModel @Inject constructor(
     )
 
     /** Strength bonus each arrow tier contributes to the max-hit formula. */
-    private val ARROW_STRENGTH_BONUS = mapOf(
-        "bronze_arrow"     to 7,
-        "iron_arrow"       to 10,
-        "steel_arrow"      to 16,
-        "mithril_arrow"    to 22,
-        "adamantite_arrow" to 31,
-        "runite_arrow"     to 49,
-    )
+    private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 
     /** Returns the combined XP boost % from all "combat" and "all" pets the player owns. */
     private fun petBoostFor(petsJson: String, ironman: Boolean = false): Int {
-        if (ironman) return 0
         val pets = try {
             json.decodeFromString<List<OwnedPet>>(petsJson)
         } catch (_: Exception) { return 0 }
-        return pets.sumOf { pet ->
+        return PetBattle.boostingPets(pets, ironman).sumOf { pet ->
             val pd = gameData.pets[pet.id]
-            if (pd != null && (pd.boostedSkill == "combat" || pd.boostedSkill == "all")) pd.boostPercent else 0
+            if (pd != null && (pd.boostedSkill == "combat" || pd.boostedSkill == "all")) PetBattle.boostPercent(pd.boostPercent, pet.xp) else 0
         }
     }
 
@@ -1364,6 +1420,8 @@ class CombatViewModel @Inject constructor(
             blockedRareDrops   = HeirloomStats.ownedHeirloomKeys(gameData.equipment, inventory),
             mercenaries         = if (boss.raid) mercRepo.combatants(flags) else emptyList(),
         )
+        // The Last Elder pays elder level scaling and Sapphires per combat skill.
+        if (flags.onElderIsle) return isleFramesXp(bossFrames, "boss", flags.elderSkillLevels, flags.embeddedSigils)
         return bossFrames.sumOf { it.xpGain.toLong() }
     }
 }

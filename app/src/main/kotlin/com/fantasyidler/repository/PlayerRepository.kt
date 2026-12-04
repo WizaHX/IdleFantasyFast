@@ -9,7 +9,9 @@ import com.fantasyidler.data.db.dao.QuestProgressDao
 import com.fantasyidler.data.json.EquipmentData
 import com.fantasyidler.data.json.PetData
 import com.fantasyidler.data.model.*
+import com.fantasyidler.data.json.ArenaTreat
 import com.fantasyidler.simulator.HeirloomStats
+import com.fantasyidler.simulator.PetBattle
 import com.fantasyidler.simulator.PrestigeBoosts
 import com.fantasyidler.simulator.PrestigePoints
 import com.fantasyidler.simulator.SkillSimulator
@@ -43,6 +45,52 @@ internal fun capeKeyForSkill(skill: String): String? = when (skill) {
 
 private fun PlayerFlags.plusSeen(keys: Collection<String>): PlayerFlags =
     if (keys.isEmpty()) this else copy(seenItemKeys = seenItemKeys + keys)
+
+/**
+ * Elder-XP level scaling: action XP scales with the current elder skill level so the
+ * grind never plateaus even with a small activity pool. +5% XP per elder level (level
+ * 1 = 1x, level 30 = 2.45x, level 60 = 3.95x, level 99 = ~5.9x).
+ */
+internal fun elderLevelXpMult(elderLevel: Int): Double =
+    1.0 + (elderLevel.coerceAtLeast(1) - 1) * 0.05
+
+/**
+ * Everything an Elder Isle payout multiplies raw frame XP by: elder level scaling times the
+ * embedded Sapphire stack. Payout, previews and the Collect summary all go through this so
+ * isle XP numbers match what is granted.
+ */
+internal fun isleXpMult(elderLevel: Int, embeddedSigils: Map<String, String>): Double =
+    elderLevelXpMult(elderLevel) * (1.0 + embeddedSigils.values.count { it == "elder_sapphire" } * 0.05)
+
+/**
+ * Isle payout XP for a batch of pre-simulated frames. Combat frames scale per skill (each
+ * combat skill has its own elder level); everything else scales by [skillName].
+ */
+internal fun isleFramesXp(
+    frames: List<SessionFrame>,
+    skillName: String,
+    elderLevels: Map<String, Int>,
+    embeddedSigils: Map<String, String>,
+): Long {
+    val bySkill = mutableMapOf<String, Long>()
+    for (f in frames) {
+        if (f.xpBySkill.isNotEmpty()) for ((skill, xp) in f.xpBySkill) bySkill[skill] = (bySkill[skill] ?: 0L) + xp
+        else bySkill[skillName] = (bySkill[skillName] ?: 0L) + f.xpGain
+    }
+    return bySkill.entries.sumOf { (skill, xp) -> (xp * isleXpMult(elderLevels[skill] ?: 1, embeddedSigils)).toLong() }
+}
+
+/**
+ * [qty] scaled by a Sigil Stone multiplier, with the fractional part rolled as the chance of one
+ * extra. Plain rounding made small drops (a single Ancient Sigil or Elder Bone) ignore every
+ * stone, so "+5% per stone" only held on large stacks (issue #2035). Never below [qty].
+ */
+internal fun sigilScaledQty(qty: Int, mult: Double, random: Random = Random.Default): Int {
+    val scaled = qty * mult
+    val whole = scaled.toInt()
+    val extra = if (random.nextDouble() < scaled - whole) 1 else 0
+    return (whole + extra).coerceAtLeast(qty)
+}
 
 enum class XpBoostPurchaseResult { SUCCESS, NOT_ENOUGH_COINS, ALREADY_ACTIVE, WEEKLY_LIMIT_REACHED }
 
@@ -265,15 +313,6 @@ class PlayerRepository @Inject constructor(
     }
 
     /**
-     * Elder-XP level scaling — action XP scales with the current elder skill level so the
-     * grind never plateaus even with a small activity pool. +5% XP per elder level (level
-     * 1 = 1x, level 30 = 2.45x, level 60 = 3.95x, level 99 = ~5.9x). Applied on top of the
-     * activity's base XP at collection time.
-     */
-    private fun elderXpMultiplier(elderLevel: Int): Double =
-        1.0 + (elderLevel.coerceAtLeast(1) - 1) * 0.05
-
-    /**
      * Bonuses aggregated from Sigil Stones embedded across all Elder pieces. Each stone
      * of a colour contributes its full bonus; equipping multiple of the same colour stacks
      * linearly. Applied on top of elder-XP level scaling at collection time.
@@ -303,7 +342,7 @@ class PlayerRepository @Inject constructor(
     /**
      * Applies per-item sigil multipliers at collection time. Specific items get their targeted
      * stone's multiplier (essence→amethyst, sigils→topaz, elder bones→diamond); everything else
-     * gets the general loot mult (emerald). Rounding never drops a stack below its base count.
+     * gets the general loot mult (emerald). See [sigilScaledQty] for the rounding.
      */
     private fun scaleLootWithSigils(items: Map<String, Int>, bonuses: SigilBonuses): Map<String, Int> {
         if (bonuses.lootMult == 1.0 && bonuses.essenceMult == 1.0 &&
@@ -315,7 +354,7 @@ class PlayerRepository @Inject constructor(
                 "elder_bone"     -> bonuses.boneMult
                 else             -> bonuses.lootMult
             }
-            if (m == 1.0) qty else (qty * m).roundToInt().coerceAtLeast(qty)
+            if (m == 1.0) qty else sigilScaledQty(qty, m)
         }
     }
 
@@ -323,12 +362,13 @@ class PlayerRepository @Inject constructor(
      * Elder Isle multi-skill collection (combat sessions where XP splits across attack/str/def/hp).
      * Routes each skill's XP into PlayerFlags.elderSkillXp; items into shared inventory. No cape
      * awards, no XP boosts, no heirloom mirror — isle is walled off from mainland bonuses.
+     * Returns the XP actually granted per skill, for the Collect summary.
      */
     suspend fun applyElderMultiSkillResults(
         xpPerSkill: Map<String, Long>,
         itemsGained: Map<String, Int>,
         coinsGained: Long,
-    ) = playerMutex.withLock {
+    ): Map<String, Long> = playerMutex.withLock {
         val player    = getOrCreatePlayer()
         val flags: PlayerFlags = json.decodeFromString(player.flags)
         val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
@@ -336,9 +376,11 @@ class PlayerRepository @Inject constructor(
         val bonuses = sigilBonusesFrom(flags)
         val newElderXp = flags.elderSkillXp.toMutableMap()
         val newElderLevels = flags.elderSkillLevels.toMutableMap()
+        val granted = mutableMapOf<String, Long>()
         for ((skill, xp) in xpPerSkill) {
             val currentLevel = flags.elderSkillLevels[skill] ?: 1
-            val scaled = (xp * elderXpMultiplier(currentLevel) * bonuses.xpMult).toLong()
+            val scaled = (xp * isleXpMult(currentLevel, flags.embeddedSigils)).toLong()
+            granted[skill] = scaled
             val updated = (newElderXp[skill] ?: 0L) + scaled
             newElderXp[skill]     = updated
             newElderLevels[skill] = XpTable.levelForXp(updated)
@@ -357,25 +399,27 @@ class PlayerRepository @Inject constructor(
                 ).plusSeen(boostedItems.keys)),
             )
         )
+        granted
     }
 
     /**
      * Elder Isle session collection: routes XP into PlayerFlags.elderSkillXp (separate pool
      * from mainland skill_xp) and adds items to the shared inventory. No cape awards, no
      * XP boosts, no heirloom mirroring — the isle is walled off from mainland bonuses.
+     * Returns the XP actually granted, for the Collect summary.
      */
     suspend fun applyElderSessionResults(
         skillName: String,
         xpGained: Long,
         itemsGained: Map<String, Int>,
-    ) = playerMutex.withLock {
+    ): Long = playerMutex.withLock {
         val player    = getOrCreatePlayer()
         val flags: PlayerFlags = json.decodeFromString(player.flags)
         val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
 
         val currentLevel = flags.elderSkillLevels[skillName] ?: 1
         val bonuses = sigilBonusesFrom(flags)
-        val scaledXp = (xpGained * elderXpMultiplier(currentLevel) * bonuses.xpMult).toLong()
+        val scaledXp = (xpGained * isleXpMult(currentLevel, flags.embeddedSigils)).toLong()
         val boostedItems = scaleLootWithSigils(itemsGained, bonuses)
         val newElderXp = flags.elderSkillXp.toMutableMap().also {
             it[skillName] = (it[skillName] ?: 0L) + scaledXp
@@ -394,6 +438,7 @@ class PlayerRepository @Inject constructor(
                 ).plusSeen(itemsGained.keys)),
             )
         )
+        scaledXp
     }
 
     /** Subtract XP from a skill, flooring at 0. Recalculates level. */
@@ -459,10 +504,12 @@ class PlayerRepository @Inject constructor(
             }
         }
 
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
         playerDao.upsert(player.copy(
             inventory   = json.encode<Map<String, Int>>(inventory),
             skillLevels = json.encode<Map<String, Int>>(levels),
             skillXp     = json.encode<Map<String, Long>>(xpMap),
+            flags       = json.encode<PlayerFlags>(HiddenAchievements.onBonesBuried(flags, buried)),
         ))
         return BuryBonesResult(buried, xpGained, awardedCape)
     }
@@ -891,6 +938,8 @@ class PlayerRepository @Inject constructor(
             characterGender = gender,
             characterRace = race,
             characterSetupDone = true,
+            // A brand-new character gets the one-time "Begin the story?" prompt.
+            storyPromptPending = flags.storyPromptPending || !flags.characterSetupDone,
             ironman = nowIronman,
             // New ironman characters can never change race; the choice is final at creation.
             ironmanRaceLocked = flags.ironmanRaceLocked || (nowIronman && !flags.characterSetupDone),
@@ -959,7 +1008,10 @@ class PlayerRepository @Inject constructor(
     suspend fun dismissCharacterSetup() = playerMutex.withLock {
         val player = getOrCreatePlayer()
         val flags: PlayerFlags = json.decodeFromString(player.flags)
-        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(characterSetupDone = true))))
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(
+            characterSetupDone = true,
+            storyPromptPending = flags.storyPromptPending || !flags.characterSetupDone,
+        ))))
     }
 
     internal suspend fun updateEquippedUnlocked(equipped: Map<String, String?>) {
@@ -1065,6 +1117,7 @@ class PlayerRepository @Inject constructor(
         val player = getOrCreatePlayer()
         val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
         val equipped: MutableMap<String, String?> = json.decodeFromString(player.equipped)
+        if (itemKey in MainStory.KEEPSAKES) return false
         if ((inventory[itemKey] ?: 0) < qty) return false
         if (protectEquipped) {
             val flags: PlayerFlags = json.decodeFromString(player.flags)
@@ -1082,11 +1135,13 @@ class PlayerRepository @Inject constructor(
             equipped.entries.forEach { if (it.value == itemKey) it.setValue(null) }
         }
 
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
         playerDao.upsert(
             player.copy(
                 coins     = player.coins + priceEach.toLong() * qty,
                 inventory = json.encode<Map<String, Int>>(inventory),
                 equipped  = json.encode<Map<String, String?>>(equipped),
+                flags     = json.encode<PlayerFlags>(HiddenAchievements.onItemsSold(flags, mapOf(itemKey to qty), bulk = false)),
             )
         )
         return true
@@ -1102,6 +1157,7 @@ class PlayerRepository @Inject constructor(
         val sold = mutableMapOf<String, Int>()
         var coins = 0L
         for ((key, qty) in items) {
+            if (key in MainStory.KEEPSAKES) continue
             val have = inventory[key] ?: 0
             val actual = qty.coerceAtMost(have)
             if (actual <= 0) continue
@@ -1114,11 +1170,13 @@ class PlayerRepository @Inject constructor(
             coins += (pricePerItem[key] ?: 0).toLong() * actual
         }
         if (sold.isNotEmpty()) {
+            val flags: PlayerFlags = json.decodeFromString(player.flags)
             playerDao.upsert(
                 player.copy(
                     coins     = player.coins + coins,
                     inventory = json.encode<Map<String, Int>>(inventory),
                     equipped  = json.encode<Map<String, String?>>(equipped),
+                    flags     = json.encode<PlayerFlags>(HiddenAchievements.onItemsSold(flags, sold, bulk = true)),
                 )
             )
         }
@@ -1171,7 +1229,8 @@ class PlayerRepository @Inject constructor(
         for ((skill, xp) in xpPerSkill) {
             val oldLevel = XpTable.levelForXp(xpMap[skill] ?: 0L)
             val scaledXp = if (efficiencyMultiplier == 1.0f) xp else (xp * efficiencyMultiplier).toLong()
-            val petPct = if (flags.ironman) 0 else perSkillPetBoostPct[skill] ?: 0
+            // Callers pass only the boosts that count (ironmen keep just the Aether Hatchling's).
+            val petPct = perSkillPetBoostPct[skill] ?: 0
             val withPet = if (petPct > 0) (scaledXp * (1.0 + petPct / 100.0)).toLong() else scaledXp
             val finalXp = (withPet * boostRepo.xpMultiplier(skill, flags, capeMult) * sigils.xpMult).toLong()
             awardedXp[skill] = finalXp
@@ -1228,7 +1287,10 @@ class PlayerRepository @Inject constructor(
         val boostFactor = boostRepo.xpBoostFactor(skillName, flags)
         val blessingMult = if (flags.ironman) 1.0f else ChurchRepository.xpMultiplier(flags, capeMult, gameData.blessings)
         val prestigeXpPct = boostRepo.prestigeXpPct(skillName, flags)
-        val finalXp = (baseXp * boostRepo.xpMultiplier(skillName, flags, capeMult)).toLong()
+        // Sigil stones apply game-wide: flat grants collect through
+        // applyMultiSkillResultsUnlocked, which folds sigils.xpMult into finalXp,
+        // so the preview must mirror it (issue #2056).
+        val finalXp = (baseXp * boostRepo.xpMultiplier(skillName, flags, capeMult) * sigilBonusesFrom(flags).xpMult).toLong()
         return FlatXpBreakdown(baseXp, finalXp, boostFactor, blessingMult, prestigeXpPct)
     }
 
@@ -1380,13 +1442,15 @@ class PlayerRepository @Inject constructor(
         }
         if (skillName == Skills.MAGIC) {
             val magicLevel = levels[Skills.MAGIC] ?: 1
-            val activeSpell = newFlags.activeSpell?.let { gameData.spells[it] }
-            if (activeSpell != null && activeSpell.magicLevelRequired > magicLevel) {
-                val fallback = gameData.spells.values
-                    .filter { it.magicLevelRequired <= magicLevel }
-                    .maxByOrNull { it.magicLevelRequired }
-                newFlags = newFlags.copy(activeSpell = fallback?.name)
-            }
+            val fallback = gameData.spells.values
+                .filter { it.magicLevelRequired <= magicLevel }
+                .maxByOrNull { it.magicLevelRequired }
+                ?.name
+            fun usable(name: String?) = (name?.let { gameData.spells[it] }?.magicLevelRequired ?: 0) <= magicLevel
+            newFlags = newFlags.copy(
+                activeSpell           = if (usable(newFlags.activeSpell)) newFlags.activeSpell else fallback,
+                magicLoadoutSpellName = if (usable(newFlags.magicLoadoutSpellName)) newFlags.magicLoadoutSpellName else fallback,
+            )
         }
         if (skillName == Skills.PRAYER) {
             val prayerLevel = levels[Skills.PRAYER] ?: 1
@@ -1455,11 +1519,202 @@ class PlayerRepository @Inject constructor(
         if (now - (flags.prestigeLastRespecAt[skillName] ?: 0L) < PRESTIGE_RESPEC_COOLDOWN_MS) {
             return@withLock PrestigeActionResult.COOLDOWN
         }
-        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(HiddenAchievements.onRespec(flags.copy(
             prestigeNodes        = flags.prestigeNodes - skillName,
             prestigeLastRespecAt = flags.prestigeLastRespecAt + (skillName to now),
-        ))))
+        ), now))))
         PrestigeActionResult.SUCCESS
+    }
+
+    // ------------------------------------------------------------------ Pet Arena
+
+    /** One pet's XP change; [newLevel] above [oldLevel] is a level-up. */
+    data class PetLevelChange(val petId: String, val oldLevel: Int, val newLevel: Int, val oldXp: Long = 0L, val newXp: Long = 0L)
+
+    /** First arena visit: owned pet [petId] becomes the starter and the first team member. */
+    suspend fun choosePetArenaStarter(petId: String): Boolean = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        val pets: List<OwnedPet> = json.decodeFromString(player.pets)
+        if (flags.petArenaStarter != null || pets.none { it.id == petId }) return@withLock false
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(petArenaStarter = petId, petTeam = listOf(petId)))))
+        true
+    }
+
+    /** Sets the Ultimate Challenge team: up to [max] distinct owned pets. */
+    suspend fun setPetChallengeTeam(petIds: List<String>, max: Int): Boolean = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val pets: List<OwnedPet> = json.decodeFromString(player.pets)
+        val owned = pets.map { it.id }.toSet()
+        if (petIds.size > max || petIds.distinct().size != petIds.size || !owned.containsAll(petIds)) return@withLock false
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(petChallengeTeam = petIds))))
+        true
+    }
+
+    /** Sets the arena team: up to [PetBattle.MAX_TEAM] distinct owned pets, in fighting order. */
+    suspend fun setPetTeam(petIds: List<String>): Boolean = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val pets: List<OwnedPet> = json.decodeFromString(player.pets)
+        val owned = pets.map { it.id }.toSet()
+        if (petIds.size > PetBattle.MAX_TEAM || petIds.distinct().size != petIds.size || !owned.containsAll(petIds)) return@withLock false
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(petTeam = petIds))))
+        true
+    }
+
+    /**
+     * Applies a collected arena session in one write: pet XP (capped at level 99), loot, coins,
+     * the win count and a newly earned badge. Returns every pet that gained XP.
+     */
+    suspend fun applyPetArenaResults(
+        petXp: Map<String, Long>,
+        items: Map<String, Int>,
+        coins: Long,
+        wins: Long,
+        badge: String?,
+        hpEnd: Map<String, Double> = emptyMap(),
+        hpAt: Long = System.currentTimeMillis(),
+        ultimateWin: Boolean = false,
+        /** A pet that dropped (id to its base boost), added if not owned yet. */
+        newPet: Pair<String, Int>? = null,
+    ): List<PetLevelChange> = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        val pets: MutableList<OwnedPet> = json.decodeFromString(player.pets)
+        val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
+        val changes = mutableListOf<PetLevelChange>()
+        for (i in pets.indices) {
+            hpEnd[pets[i].id]?.let { frac -> pets[i] = pets[i].copy(hpFraction = frac, hpAt = hpAt) }
+        }
+        for (i in pets.indices) {
+            val gain = petXp[pets[i].id] ?: continue
+            val oldXp = pets[i].xp
+            val xp = (oldXp + gain).coerceAtMost(PetBattle.MAX_XP)
+            pets[i] = pets[i].copy(xp = xp)
+            changes += PetLevelChange(pets[i].id, PetBattle.level(oldXp), PetBattle.level(xp), oldXp, xp)
+        }
+        val gained = items.filterValues { it > 0 }
+        for ((key, qty) in gained) inventory[key] = (inventory[key] ?: 0) + qty
+        if (newPet != null && pets.none { it.id == newPet.first }) pets.add(OwnedPet(id = newPet.first, boostPercent = newPet.second))
+        val newFlags = flags.copy(
+            petArenaWins    = flags.petArenaWins + wins,
+            petBadges       = if (badge != null) flags.petBadges + badge else flags.petBadges,
+            petUltimateWins = flags.petUltimateWins + if (ultimateWin) 1 else 0,
+        ).plusSeen(gained.keys)
+        playerDao.upsert(player.copy(
+            coins     = player.coins + coins.coerceAtLeast(0L),
+            inventory = json.encode<Map<String, Int>>(inventory),
+            pets      = json.encode<List<OwnedPet>>(pets),
+            flags     = json.encode<PlayerFlags>(newFlags),
+        ))
+        changes
+    }
+
+    /** Spends the Well Fed bonus of the pets entering a battle and fixes their HP share ([fractions]) as of [now]. */
+    suspend fun beginPetBattle(fractions: Map<String, Double>, now: Long, spendWellFed: Boolean = true) = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val pets: List<OwnedPet> = json.decodeFromString(player.pets)
+        val updated = pets.map { p ->
+            fractions[p.id]?.let { p.copy(hpFraction = it, hpAt = now, wellFed = if (spendWellFed) 0 else p.wellFed) } ?: p
+        }
+        playerDao.upsert(player.copy(pets = json.encode<List<OwnedPet>>(updated)))
+    }
+
+    /**
+     * Pet Arena auto-feed: heals each of [petIds] from the inventory's treats, in the player's
+     * chosen order and skipping the treats they turned off, until it is full or the treats run out
+     * (see PetBattle.autoFeed). One write; returns the treats eaten.
+     */
+    suspend fun autoFeedPets(petIds: List<String>, treats: Map<String, ArenaTreat>, now: Long = System.currentTimeMillis()): Map<String, Int> = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
+        val pets: MutableList<OwnedPet> = json.decodeFromString(player.pets)
+        val eaten = linkedMapOf<String, Int>()
+        for (id in petIds) {
+            val i = pets.indexOfFirst { it.id == id }
+            if (i < 0) continue
+            val fed = PetBattle.autoFeed(PetBattle.restedFraction(pets[i].hpFraction, pets[i].hpAt, now), pets[i].wellFed, treats, inventory,
+                excluded = flags.petTreatsExcluded, order = flags.petTreatOrder)
+            if (fed.eaten.isEmpty()) continue
+            for ((key, qty) in fed.eaten) {
+                val left = (inventory[key] ?: 0) - qty
+                if (left <= 0) inventory.remove(key) else inventory[key] = left
+                eaten[key] = (eaten[key] ?: 0) + qty
+            }
+            pets[i] = pets[i].copy(hpFraction = fed.fraction, hpAt = now, wellFed = fed.wellFed)
+        }
+        if (eaten.isNotEmpty()) playerDao.upsert(player.copy(
+            inventory = json.encode<Map<String, Int>>(inventory),
+            pets      = json.encode<List<OwnedPet>>(pets),
+        ))
+        eaten
+    }
+
+    /**
+     * Feeds [qty] of [treatKey] to owned pet [petId]: heals it and makes it Well Fed for its next
+     * battle (see PetBattle.feed). False when the pet or treats are missing, or it would do nothing.
+     */
+    suspend fun feedPetTreat(petId: String, treatKey: String, qty: Int, treat: ArenaTreat): Boolean = playerMutex.withLock {
+        if (qty <= 0) return@withLock false
+        val player = getOrCreatePlayer()
+        val inventory: MutableMap<String, Int> = json.decodeFromString(player.inventory)
+        val pets: MutableList<OwnedPet> = json.decodeFromString(player.pets)
+        val i = pets.indexOfFirst { it.id == petId }
+        val have = inventory[treatKey] ?: 0
+        if (i < 0 || have < qty) return@withLock false
+        val now = System.currentTimeMillis()
+        val fraction = PetBattle.restedFraction(pets[i].hpFraction, pets[i].hpAt, now)
+        if (fraction >= 1.0 && pets[i].wellFed >= treat.wellFed) return@withLock false
+        val (healed, wellFed) = PetBattle.feed(fraction, pets[i].wellFed, treat, qty)
+        if (have == qty) inventory.remove(treatKey) else inventory[treatKey] = have - qty
+        pets[i] = pets[i].copy(hpFraction = healed, hpAt = now, wellFed = wellFed)
+        playerDao.upsert(player.copy(
+            inventory = json.encode<Map<String, Int>>(inventory),
+            pets      = json.encode<List<OwnedPet>>(pets),
+        ))
+        true
+    }
+
+    /** Feeds one collected session into the hidden achievement counters (deaths, dry streaks, ...). */
+    suspend fun recordHiddenSessionStats(session: SkillSession, frames: List<SessionFrame>) {
+        val skill = session.skillName
+        val boss = if (skill == "boss") gameData.bosses[session.activityKey] else null
+        val dungeon = if (skill == "combat") gameData.dungeons[session.activityKey] else null
+        // Cooking's pet is raid-only and farming rolls per harvest, so neither rolls per minute.
+        val skillPetId = if (skill in Skills.ALL && skill != Skills.COOKING && skill != Skills.FARMING)
+            gameData.pets.values.firstOrNull { it.boostedSkill == skill }?.id else null
+        val info = HiddenAchievements.SessionInfo(
+            skillName               = skill,
+            activityKey             = session.activityKey,
+            isElder                 = session.isElderSession,
+            skillPetId              = skillPetId,
+            bossPetId               = boss?.pet?.id,
+            dungeonRecommendedLevel = dungeon?.recommendedLevel ?: 0,
+            dungeonSafeZone         = dungeon?.safeZone ?: false,
+        )
+        updateFlagsAtomically { HiddenAchievements.onSessionCollected(it, info, frames) }
+    }
+
+    /**
+     * Ratchets [PlayerFlags.hiddenAchievements] forward with whatever [evaluate] says the current
+     * state has earned, and marks every unlock as announced. Returns the ids that still needed
+     * their banner (in display order), so each one is shown exactly once per character.
+     */
+    suspend fun syncHiddenAchievements(evaluate: (Player, PlayerFlags) -> Set<String>): List<String> = playerMutex.withLock {
+        val player = playerDao.getPlayer() ?: return@withLock emptyList()
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        val now = System.currentTimeMillis()
+        val earned = evaluate(player, flags) - flags.hiddenAchievements.keys
+        val unlocked = flags.hiddenAchievements + earned.associateWith { now }
+        val toAnnounce = unlocked.keys - flags.hiddenAnnounced
+        if (earned.isEmpty() && toAnnounce.isEmpty()) return@withLock emptyList()
+        playerDao.upsert(player.copy(flags = json.encode<PlayerFlags>(flags.copy(
+            hiddenAchievements = unlocked,
+            hiddenAnnounced    = flags.hiddenAnnounced + toAnnounce,
+        ))))
+        HiddenAchievements.ALL.filter { it in toAnnounce }
     }
 
     /**
@@ -1506,7 +1761,8 @@ class PlayerRepository @Inject constructor(
 
         /** Coin-drop multiplier from the Golden Goose pet (Monument stage 4); applies wherever Fortune blessings do. */
         fun gooseCoinMultiplier(pets: List<OwnedPet>): Double =
-            1.0 + (pets.firstOrNull { it.id == MonumentRepository.GOLDEN_GOOSE_PET_ID }?.boostPercent ?: 0) / 100.0
+            1.0 + (pets.firstOrNull { it.id == MonumentRepository.GOLDEN_GOOSE_PET_ID }
+                ?.let { PetBattle.boostPercent(it.boostPercent, it.xp) } ?: 0) / 100.0
     }
 
     /**
@@ -1590,21 +1846,35 @@ class PlayerRepository @Inject constructor(
         ))
     }
 
+    /** What a pet drop did: a new pet, a duplicate that raised its tier, or a duplicate with no tier left to gain. */
+    enum class PetDrop { NEW, ASCENDED, DUPLICATE }
+
     /**
-     * Adds [petId] to the player's pet list if not already owned.
-     * Returns true if the pet was newly added, false if already owned.
+     * Awards [count] drops of [petId]: the first joins the collection if it isn't owned yet, and every
+     * duplicate raises its ascension one tier until it fights at legendary strength (PetBattle.maxAscension).
+     * Returns the best thing that happened.
      */
-    suspend fun addPetIfNew(petId: String, boostPercent: Int = 0): Boolean = playerMutex.withLock {
-        addPetIfNewUnlocked(petId, boostPercent)
+    suspend fun awardPet(petId: String, boostPercent: Int = 0, count: Int = 1): PetDrop = playerMutex.withLock {
+        awardPetUnlocked(petId, boostPercent, count)
     }
 
-    internal suspend fun addPetIfNewUnlocked(petId: String, boostPercent: Int = 0): Boolean {
+    internal suspend fun awardPetUnlocked(petId: String, boostPercent: Int = 0, count: Int = 1): PetDrop {
         val player = getOrCreatePlayer()
         val pets: MutableList<OwnedPet> = json.decodeFromString(player.pets)
-        if (pets.any { it.id == petId }) return false
-        pets.add(OwnedPet(id = petId, boostPercent = boostPercent))
-        playerDao.upsert(player.copy(pets = json.encode<List<OwnedPet>>(pets)))
-        return true
+        val maxAscension = gameData.pets[petId]?.let { PetBattle.maxAscension(it) } ?: 0
+        var result = PetDrop.DUPLICATE
+        repeat(count.coerceAtLeast(1)) {
+            val i = pets.indexOfFirst { it.id == petId }
+            when {
+                i < 0 -> { pets.add(OwnedPet(id = petId, boostPercent = boostPercent)); result = PetDrop.NEW }
+                pets[i].ascension < maxAscension -> {
+                    pets[i] = pets[i].copy(ascension = pets[i].ascension + 1)
+                    if (result != PetDrop.NEW) result = PetDrop.ASCENDED
+                }
+            }
+        }
+        if (result != PetDrop.DUPLICATE) playerDao.upsert(player.copy(pets = json.encode<List<OwnedPet>>(pets)))
+        return result
     }
 
     /**
@@ -1647,6 +1917,16 @@ class PlayerRepository @Inject constructor(
         )
         return json.encode<PlayerExport>(export.copy(sig = saveSignature(export)))
     }
+
+    /**
+     * True when the live character holds quest or farming content: any quest-progress row (rows
+     * are content under deleteAll semantics) or any patch row with a non-null crop (clearAll-aware:
+     * clearAll NULLs rows instead of deleting them, so NULL-crop rows read as empty). Lets the
+     * save-slot recovery probe tell an idle-but-intact character from a mid-reset-wiped one.
+     */
+    suspend fun hasQuestOrPatchContent(): Boolean =
+        questProgressDao.getAllProgress().isNotEmpty() ||
+            farmingPatchDao.getAllPatches().any { it.cropType != null }
 
     /** Result of [importSave]: the applied export, and whether an edited ironman save was demoted. */
     data class ImportedSave(val export: PlayerExport, val ironmanDemoted: Boolean)
@@ -1703,7 +1983,7 @@ class PlayerRepository @Inject constructor(
 
     // Finds the end of the root JSON object and drops any trailing garbage.
     // Guards against files that were written twice without truncation.
-    private fun stripJsonGarbage(s: String): String {
+    internal fun stripJsonGarbage(s: String): String {
         var depth = 0
         var inString = false
         var escape = false
@@ -1846,6 +2126,7 @@ class PlayerRepository @Inject constructor(
             return@withLock null
         }
         val grantedKey = (reward as? DailyReward.DwarvenItemReward)?.itemKey
+            ?: (reward as? DailyReward.DivineItemReward)?.itemKey
         if (grantedKey != null) inventory[grantedKey] = (inventory[grantedKey] ?: 0) + 1
 
         playerDao.upsert(
@@ -1997,6 +2278,8 @@ class PlayerRepository @Inject constructor(
             shopKeepOneOfEach         = carrySettingsFrom.shopKeepOneOfEach,
             foodEatThresholdPct       = carrySettingsFrom.foodEatThresholdPct,
             foodEatOrder              = carrySettingsFrom.foodEatOrder,
+            petTreatsExcluded         = carrySettingsFrom.petTreatsExcluded,
+            petTreatOrder             = carrySettingsFrom.petTreatOrder,
             dailyResetHour            = carrySettingsFrom.dailyResetHour,
             batteryPromptShown        = carrySettingsFrom.batteryPromptShown,
         )

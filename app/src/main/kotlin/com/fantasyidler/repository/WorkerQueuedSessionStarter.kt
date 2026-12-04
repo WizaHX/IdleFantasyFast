@@ -6,12 +6,14 @@ import com.fantasyidler.data.model.PlayerFlags
 import com.fantasyidler.data.model.QueuedAction
 import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.data.model.Skills
+import com.fantasyidler.simulator.ArrowStats
 import com.fantasyidler.simulator.HeirloomStats
 import com.fantasyidler.simulator.CombatSimulator
 import com.fantasyidler.simulator.SkillSimulator
 import com.fantasyidler.simulator.ThievingSimulator
 import com.fantasyidler.simulator.XpTable
 import com.fantasyidler.ui.viewmodel.combatLevelFrom
+import com.fantasyidler.ui.viewmodel.workerRefundMaterials
 import com.fantasyidler.util.toolEfficiency
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +43,8 @@ class WorkerQueuedSessionStarter @Inject constructor(
     private val mutex = Mutex()
 
     suspend fun startNextQueued(slot: Int = 1): Boolean {
+        // Only the two town-worker slots have queues; the Pet Arena slot must never borrow one.
+        if (slot !in 1..2) return false
         return playerRepo.playerMutex.withLock {
             mutex.withLock {
                 val current = sessionRepo.getActiveWorkerSession(slot)
@@ -51,8 +55,12 @@ class WorkerQueuedSessionStarter @Inject constructor(
                         startQueuedAction(slot, next)
                         return@withLock true
                     } catch (_: ActionNoLongerQualifiesException) {
-                        // Level gate no longer met (post-prestige): discard and try the next
-                        // action instead of requeueing it to block the worker (issue #1605).
+                        // Level gate no longer met (post-prestige): refund prepaid primaries
+                        // plus catalyst before discarding, then try the next action (issue #2013).
+                        next?.let { dropped ->
+                            val refund = workerRefundMaterials(dropped, gameData)
+                            if (refund.isNotEmpty()) playerRepo.addItemsUnlocked(refund)
+                        }
                         next = playerRepo.dequeueNextWorkerActionUnlocked(slot)
                     } catch (_: Exception) {
                         playerRepo.requeueWorkerActionAtFrontUnlocked(slot, next)
@@ -191,7 +199,10 @@ class WorkerQueuedSessionStarter @Inject constructor(
                     leveledUp   = XpTable.levelForXp(xpAfter) > level,
                     kills       = qty,
                 ))
-                startSession(slot, action, frames, durationMs, efficiencyMultiplier, levelAtStart)
+                // Ashes were prepaid at order time; the stored qty is preferred and legacy
+                // actions without it fall back to the order-time cost (issue #2013).
+                val catalystQty = if (action.catalystKey != null) action.catalystQty.takeIf { it > 0 } ?: (qty + 9) / 10 else 0
+                startSession(slot, action, frames, durationMs, efficiencyMultiplier, levelAtStart, action.catalystKey, catalystQty)
             }
             Skills.PRAYER -> {
                 val boneKey     = action.activityKey
@@ -245,7 +256,8 @@ class WorkerQueuedSessionStarter @Inject constructor(
                 val outputKey   = if (catalystKey != null) "enhanced_${action.activityKey}" else action.activityKey
                 if (catalystKey != null) playerRepo.consumeItemsUnlocked(mapOf(catalystKey to qty))
                 val frames = buildCraftFrames(xpMap[Skills.HERBLORE] ?: 0L, qty, r.xpPerItem, r.outputQuantity, outputKey)
-                startSession(slot, action, frames, durationMs, efficiencyMultiplier, levelAtStart)
+                // Record the just-consumed catalyst so dismiss can refund it (issue #2013).
+                startSession(slot, action, frames, durationMs, efficiencyMultiplier, levelAtStart, catalystKey, if (catalystKey != null) qty else 0)
             }
             Skills.CONSTRUCTION -> {
                 val r   = gameData.constructionRecipes[action.activityKey] ?: return
@@ -391,6 +403,8 @@ class WorkerQueuedSessionStarter @Inject constructor(
         durationMs: Long,
         efficiencyMultiplier: Float,
         levelAtStart: Int = 0,
+        catalystKey: String? = null,
+        catalystQty: Int = 0,
     ) {
         sessionRepo.startWorkerSession(
             workerSlot           = slot,
@@ -402,7 +416,10 @@ class WorkerQueuedSessionStarter @Inject constructor(
             efficiencyMultiplier = efficiencyMultiplier,
             levelAtStart         = levelAtStart,
             weaponSlot           = action.weaponSlot,
-         playerMutexHeld = true,)
+            playerMutexHeld = true,
+            catalystKey = catalystKey,
+            catalystQty = catalystQty,
+        )
     }
 
     private fun encodeFrames(frames: List<SessionFrame>): String =
@@ -451,12 +468,5 @@ class WorkerQueuedSessionStarter @Inject constructor(
         "steel_arrow", "iron_arrow", "bronze_arrow",
     )
 
-    private val ARROW_STRENGTH_BONUS = mapOf(
-        "bronze_arrow"     to 7,
-        "iron_arrow"       to 10,
-        "steel_arrow"      to 16,
-        "mithril_arrow"    to 22,
-        "adamantite_arrow" to 31,
-        "runite_arrow"     to 49,
-    )
+    private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 }
