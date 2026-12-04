@@ -11,8 +11,9 @@ internal fun directDungeonDurationMs(
     mainlandAgility: Int,
     floorReductionMin: Double,
     chronosMultiplier: Float,
+    elderSpeedReduction: Float = 0f,
 ): Long {
-    if (isElder) return SkillSimulator.elderSessionDurationMs(elderAgility)
+    if (isElder) return SkillSimulator.elderSessionDurationMs(elderAgility, elderSpeedReduction)
     return SkillSimulator.sessionDurationMs(mainlandAgility, floorReductionMin, chronosMultiplier)
 }
 
@@ -22,7 +23,8 @@ internal fun directBossFrameMs(
     mainlandAgility: Int,
     floorReductionMin: Double,
     chronosMultiplier: Float,
+    elderSpeedReduction: Float = 0f,
 ): Long {
-    if (isElder) return SkillSimulator.elderSessionDurationMs(elderAgility) / 60L
+    if (isElder) return SkillSimulator.elderSessionDurationMs(elderAgility, elderSpeedReduction) / 60L
     return SkillSimulator.sessionDurationMs(mainlandAgility, floorReductionMin, chronosMultiplier) / 60L
 }

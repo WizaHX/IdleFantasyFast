@@ -802,6 +802,7 @@ class CombatViewModel @Inject constructor(
                     mainlandAgility = mainlandAgilityDirect,
                     floorReductionMin = mainlandFloorDirect,
                     chronosMultiplier = mainlandChronosDirect,
+                    elderSpeedReduction = gameData.sessionSpeedReductionOverride ?: 0f,
                 )
                 val alarmOffsetMs = CombatSimulator.deathAlarmOffsetMs(result.frames, effectiveDurationMs / 60L)
                 sessionRepo.startSession(
@@ -1034,6 +1035,7 @@ class CombatViewModel @Inject constructor(
                     mainlandAgility = mainlandAgilityBossDirect,
                     floorReductionMin = mainlandFloorBossDirect,
                     chronosMultiplier = mainlandChronosBossDirect,
+                    elderSpeedReduction = gameData.sessionSpeedReductionOverride ?: 0f,
                 )
                 val bossDurationMs = boss.durationMinutes * frameMs
                 sessionRepo.startSession(

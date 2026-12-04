@@ -19,6 +19,7 @@ import com.fantasyidler.repository.GuildRepository
 import com.fantasyidler.repository.PlayerRepository
 import com.fantasyidler.repository.QuestRepository
 import com.fantasyidler.repository.QueuedSessionStarter
+import com.fantasyidler.repository.SessionRepository
 import com.fantasyidler.repository.SlayerRepository
 import com.fantasyidler.repository.TownRepository
 import com.fantasyidler.repository.WeeklyQuestRepository
@@ -93,6 +94,7 @@ data class SlayerUiState(
 class SlayerViewModel @Inject constructor(
     private val boostRepo: BoostRepository,
     private val playerRepo: PlayerRepository,
+    private val sessionRepo: SessionRepository,
     private val slayerRepo: SlayerRepository,
     val gameData: GameDataRepository,
     private val queuedSessionStarter: QueuedSessionStarter,

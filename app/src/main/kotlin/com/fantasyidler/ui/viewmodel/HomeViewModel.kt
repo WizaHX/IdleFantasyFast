@@ -531,7 +531,7 @@ class HomeViewModel @Inject constructor(
             // Isle wall-clock ignores mainland agility/floor/Chronos; elder Agility is the
             // only lever. Per-entry choice below keys on the stamped isElderSession flag
             // (like startQueuedAction), not the live isle flag (issue #2034).
-            val isleSessionMs = SkillSimulator.elderSessionDurationMs(elderAgility)
+            val isleSessionMs = SkillSimulator.elderSessionDurationMs(elderAgility, gameData.sessionSpeedReductionOverride ?: 0f)
             // A repeat chain only ever has its current run in the DB; the remaining runs
             // live in the repeat flags, so price them in or the queue ETA covers just the
             // current run (issue #1750). Priced like the queued-entry sum below.
