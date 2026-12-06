@@ -20,7 +20,6 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Velocity
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 /**
@@ -40,29 +39,19 @@ val LocalAppFontScale = compositionLocalOf { 1f }
  * (startDragImmediately) before content ever sees it (issues #1123, #1365, #1725, #1761,
  * #1791).
  *
- * All leftover deltas and fling velocity are therefore consumed here. With [sheetState] the
- * connection then takes over the sheet's gesture duties itself:
- * - after every content fling, the zero-distance zombie settle is cancelled by seizing the
- *   drag mutex through the public expand() and releasing it a frame later, so taps land
- *   again within a few frames;
- * - a decisive downward fling closes the sheet via hide() + [onSwipeDismissed], keeping
- *   fling-to-close from a list working (issue #1174). Material3's own settle can't do this
- *   anymore: with the sheet pinned to its anchor it targets the current value regardless of
- *   velocity.
+ * The connection consumes leftover drag deltas and fling velocity so scrolling to an edge
+ * keeps the sheet open. After a content fling, expand() interrupts Material3's settle at its
+ * current anchor and releases the drag mutex a frame later so taps can land again.
  *
- * The drag handle, scrim tap, and back button are unaffected. Without a [sheetState] the
- * zombie settle still runs, so pass one for any sheet whose content is scrollable.
+ * The drag handle, scrim tap, and back button remain available.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun rememberSheetSwipeConnection(
-    sheetState: SheetState?,
-    onSwipeDismissed: (() -> Unit)?,
+    sheetState: SheetState,
 ): NestedScrollConnection {
-    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    return remember(density, scope, sheetState, onSwipeDismissed) {
-        val dismissVelocityPx = with(density) { 125.dp.toPx() }
+    return remember(scope, sheetState) {
         object : NestedScrollConnection {
             // Drag deltas are consumed so the sheet never follows the finger. Fling-phase
             // deltas (SideEffect) must pass untouched: consuming them makes the inner list's
@@ -76,16 +65,12 @@ private fun rememberSheetSwipeConnection(
             ): Offset = if (source == NestedScrollSource.UserInput) available else Offset.Zero
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                val velocity = available.y
-                if (sheetState != null) scope.launch {
+                scope.launch {
                     // Two frames so Material3's own post-fling settle has started; acting on
                     // the drag mutex sooner would lose it to that settle instead.
                     withFrameNanos { }
                     withFrameNanos { }
-                    if (velocity >= dismissVelocityPx) {
-                        runCatching { sheetState.hide() }
-                        if (!sheetState.isVisible) onSwipeDismissed?.invoke()
-                    } else if (sheetState.currentValue == sheetState.targetValue) {
+                    if (sheetState.isVisible && sheetState.currentValue == sheetState.targetValue) {
                         val grab = launch { runCatching { sheetState.expand() } }
                         withFrameNanos { }
                         grab.cancel()
@@ -101,8 +86,7 @@ private fun rememberSheetSwipeConnection(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScaledSheetContent(
-    sheetState: SheetState? = null,
-    onSwipeDismissed: (() -> Unit)? = null,
+    sheetState: SheetState,
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -115,7 +99,7 @@ fun ScaledSheetContent(
         // their own area, and taps pass through untouched (drags only engage past touch slop).
         Box(
             Modifier
-                .nestedScroll(rememberSheetSwipeConnection(sheetState, onSwipeDismissed))
+                .nestedScroll(rememberSheetSwipeConnection(sheetState))
                 .scrollable(rememberScrollableState { 0f }, Orientation.Vertical)
         ) {
             content()

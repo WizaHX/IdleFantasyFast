@@ -311,13 +311,9 @@ fun SkillActivitySheet(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         // Sheets with an internal quantity page register how to step back one level here, so
         // the system back button matches the in-sheet back link instead of closing the whole
-        // sheet (issue #1330). Back press and scrim tap fire onDismissRequest while the sheet
-        // is still visible; a swipe-down has already settled hidden and always closes.
+        // sheet (issue #1330). A scrim tap can also step back while the sheet is still
+        // visible. Dragging the handle to the hidden state closes the sheet.
         val sheetBackStep = remember { mutableStateOf<(() -> Unit)?>(null) }
-        val onSwipeDismissed = {
-            viewModel.dismissSheet()
-            craftingViewModel.dismissRecipe()
-        }
         ModalBottomSheet(
             onDismissRequest = {
                 val stepBack = sheetBackStep.value
@@ -369,9 +365,9 @@ fun SkillActivitySheet(
                 )
             }
             if (sheet is SheetState.Mercantile || sheet is SheetState.Farming) {
-                ScaledSheetContent(sheetState, onSwipeDismissed) { dailyBanner() }
+                ScaledSheetContent(sheetState) { dailyBanner() }
             }
-            ScaledSheetContent(sheetState, onSwipeDismissed) {
+            ScaledSheetContent(sheetState) {
                 when (sheet) {
                     is SheetState.Mining -> MiningSheet(
                         guildDailyButton = dailyBanner,
