@@ -40,15 +40,15 @@ val LocalAppFontScale = compositionLocalOf { 1f }
  * #1791).
  *
  * The connection consumes leftover drag deltas and fling velocity so scrolling to an edge
- * keeps the sheet open. After a content fling, expand() interrupts Material3's settle at its
- * current anchor and releases the drag mutex a frame later so taps can land again.
+ * keeps the sheet open. With a [sheetState], expand() interrupts Material3's settle after a
+ * content fling and releases the drag mutex a frame later so taps can land again.
  *
  * The drag handle, scrim tap, and back button remain available.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun rememberSheetSwipeConnection(
-    sheetState: SheetState,
+    sheetState: SheetState?,
 ): NestedScrollConnection {
     val scope = rememberCoroutineScope()
     return remember(scope, sheetState) {
@@ -65,7 +65,7 @@ private fun rememberSheetSwipeConnection(
             ): Offset = if (source == NestedScrollSource.UserInput) available else Offset.Zero
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                scope.launch {
+                if (sheetState != null) scope.launch {
                     // Two frames so Material3's own post-fling settle has started; acting on
                     // the drag mutex sooner would lose it to that settle instead.
                     withFrameNanos { }
@@ -86,7 +86,7 @@ private fun rememberSheetSwipeConnection(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScaledSheetContent(
-    sheetState: SheetState,
+    sheetState: SheetState? = null,
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
