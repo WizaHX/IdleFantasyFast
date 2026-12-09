@@ -349,6 +349,7 @@ class PlayerRepository @Inject constructor(
         efficiencyMultiplier: Float = 1.0f,
         sessionId: String? = null,
         applyXpBoosts: Boolean = true,
+        grantedItems: MutableMap<String, Int>? = null,
     ): List<String> = playerMutex.withLock {
         val player    = getOrCreatePlayer()
         val flags: PlayerFlags = json.decodeFromString(player.flags)
@@ -364,6 +365,7 @@ class PlayerRepository @Inject constructor(
         val efficiencyItems = if (efficiencyMultiplier == 1.0f) itemsGained
             else itemsGained.mapValues { (_, v) -> (v * efficiencyMultiplier).roundToInt().coerceAtLeast(1) }
         val scaledItems = scaleLootWithSigils(efficiencyItems, sigils)
+        grantedItems?.let { out -> for ((k, v) in scaledItems) out[k] = (out[k] ?: 0) + v }
 
         val levels: MutableMap<String, Int>  = json.decodeFromString(player.skillLevels)
         val xpMap: MutableMap<String, Long>  = json.decodeFromString(player.skillXp)
@@ -1175,6 +1177,56 @@ class PlayerRepository @Inject constructor(
         if (newFlags != flags) updateFlagsUnlocked(newFlags)
     }
 
+    /**
+     * Equips saved loadout [preset]: every slot it recorded, its weapon style, arrows and spell.
+     * Gear no longer owned or not yet equippable is skipped and that slot is left as it is.
+     * Also refreshes the style's remembered armor so switching styles later doesn't undo it.
+     * Returns the skipped item keys.
+     */
+    suspend fun applyGearPreset(preset: GearPreset, equipment: Map<String, EquipmentData>): List<String> = playerMutex.withLock {
+        val player = getOrCreatePlayer()
+        val flags: PlayerFlags = json.decodeFromString(player.flags)
+        val inventory: Map<String, Int> = json.decodeFromString(player.inventory)
+        val skillLevels: Map<String, Int> = json.decodeFromString(player.skillLevels)
+        val currentEquipped: Map<String, String?> = json.decodeFromString(player.equipped)
+        val newEquipped = currentEquipped.toMutableMap()
+        val skipped = mutableListOf<String>()
+        for (slot in EquipSlot.COMBAT_SLOTS) {
+            if (!preset.equipped.containsKey(slot)) continue
+            val key = preset.equipped[slot]
+            if (key == null) { newEquipped[slot] = null; continue }
+            val item = equipment[key]
+            val owned = (inventory[key] ?: 0) > 0
+            val levelOk = item != null && item.requirements.all { (skill, lvl) -> (skillLevels[skill] ?: 1) >= lvl }
+            if (owned && levelOk) newEquipped[slot] = key else skipped += key
+        }
+        val activeSlot = preset.activeWeaponSlot?.takeIf { it in EquipSlot.WEAPON_SLOTS } ?: flags.activeWeaponSlot
+        if (activeSlot != null && equipment[newEquipped[activeSlot]]?.twoHanded == true) newEquipped[EquipSlot.SHIELD] = null
+        if (newEquipped != currentEquipped) updateEquippedUnlocked(newEquipped)
+
+        val style = activeSlot?.let { EquipSlot.combatStyleForSlot(it) }
+        val arrow = preset.arrowKey?.takeIf { (inventory[it] ?: 0) > 0 }
+        var newFlags = flags.copy(activeWeaponSlot = activeSlot)
+        if (style != null) {
+            newFlags = newFlags.copy(armorLoadouts = flags.armorLoadouts + (style to EquipSlot.ARMOR_SLOTS.associateWith { newEquipped[it] }))
+        }
+        if (arrow != null) {
+            newFlags = newFlags.copy(equippedArrows = arrow, rangedLoadoutArrowKey = if (style == "ranged") arrow else newFlags.rangedLoadoutArrowKey)
+        }
+        if (preset.spellName != null) {
+            newFlags = newFlags.copy(activeSpell = preset.spellName, magicLoadoutSpellName = if (style == "magic") preset.spellName else newFlags.magicLoadoutSpellName)
+        }
+        if (newFlags != flags) updateFlagsUnlocked(newFlags)
+        skipped
+    }
+
+    /** Applies [transform] to the saved gear loadouts under the player lock. */
+    suspend fun updateGearPresets(transform: (List<GearPreset>) -> List<GearPreset>) = playerMutex.withLock {
+        val flags: PlayerFlags = json.decodeFromString(getOrCreatePlayer().flags)
+        val updated = transform(flags.gearPresets).take(GearPreset.MAX_PRESETS)
+        if (updated != flags.gearPresets) updateFlagsUnlocked(flags.copy(gearPresets = updated))
+    }
+
     suspend fun updatePets(pets: List<OwnedPet>) = playerMutex.withLock {
         val player = getOrCreatePlayer()
         playerDao.upsert(player.copy(pets = json.encode<List<OwnedPet>>(pets)))
@@ -1213,7 +1265,7 @@ class PlayerRepository @Inject constructor(
         if ((inventory[itemKey] ?: 0) < qty) return false
         if (protectEquipped) {
             val flags: PlayerFlags = json.decodeFromString(player.flags)
-            val loadoutReferenced = flags.armorLoadouts.values.any { itemKey in it.values }
+            val loadoutReferenced = flags.sellProtectedLoadouts().values.any { itemKey in it.values }
             val protectedCopies = maxOf(
                 equipped.values.count { it == itemKey },
                 if (loadoutReferenced) 1 else 0,
@@ -1287,8 +1339,9 @@ class PlayerRepository @Inject constructor(
         efficiencyMultiplier: Float = 1.0f,
         perSkillPetBoostPct: Map<String, Int> = emptyMap(),
         sessionId: String? = null,
+        grantedItems: MutableMap<String, Int>? = null,
     ): List<String> = playerMutex.withLock {
-        applyMultiSkillResultsUnlocked(xpPerSkill, itemsGained, coinsGained, efficiencyMultiplier, perSkillPetBoostPct, sessionId)
+        applyMultiSkillResultsUnlocked(xpPerSkill, itemsGained, coinsGained, efficiencyMultiplier, perSkillPetBoostPct, sessionId, grantedItems)
     }
 
     internal suspend fun applyMultiSkillResultsUnlocked(
@@ -1298,6 +1351,7 @@ class PlayerRepository @Inject constructor(
         efficiencyMultiplier: Float = 1.0f,
         perSkillPetBoostPct: Map<String, Int> = emptyMap(),
         sessionId: String? = null,
+        grantedItems: MutableMap<String, Int>? = null,
     ): List<String> {
         val player    = getOrCreatePlayer()
         val flags: PlayerFlags = json.decodeFromString(player.flags)
@@ -1310,6 +1364,7 @@ class PlayerRepository @Inject constructor(
         val efficiencyItems = if (efficiencyMultiplier == 1.0f) itemsGained
             else itemsGained.mapValues { (_, v) -> (v * efficiencyMultiplier).roundToInt().coerceAtLeast(1) }
         val scaledItems = scaleLootWithSigils(efficiencyItems, sigils)
+        grantedItems?.let { out -> for ((k, v) in scaledItems) out[k] = (out[k] ?: 0) + v }
 
         val levels:    MutableMap<String, Int>  = json.decodeFromString(player.skillLevels)
         val xpMap:     MutableMap<String, Long> = json.decodeFromString(player.skillXp)

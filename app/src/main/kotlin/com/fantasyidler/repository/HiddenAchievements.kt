@@ -87,6 +87,15 @@ object HiddenAchievements {
     const val DEVOTED_MAX_GAP_MS      = 36L * 3_600_000L
     /** Skilling pets roll once a minute; a session pools at least this many rolls. */
     const val SKILL_ROLLS_PER_SESSION = 60
+    /**
+     * Craft sessions from before 2.3.2 only kept whether the pet dropped, not where, so two
+     * drops can't land within 10 rolls of each other. For Deja Vu each of those counts as a
+     * single roll; newer crafts record their rolls ([SessionFrame.petRolls]).
+     */
+    private val BATCH_ROLL_SKILLS = setOf(
+        Skills.FIREMAKING, Skills.RUNECRAFTING, Skills.SMITHING, Skills.FLETCHING,
+        Skills.CRAFTING, Skills.CONSTRUCTION, Skills.ENCHANTING, Skills.HERBLORE,
+    )
 
     /** The 8 isle-only pets (7 elder dungeon drops + the Last Elder's familiar). */
     val ELDER_ISLE_PET_IDS: Set<String> = setOf(
@@ -106,6 +115,8 @@ object HiddenAchievements {
     const val STAT_DAILY_STREAK_RESET = "daily_streak_reset"
     /** Sessions in a skill since its pet last hit. */
     fun skillDryKey(skill: String) = "pet_dry:$skill"
+    /** Dry craft minutes not yet adding up to a whole session for Pet Hater. */
+    fun craftDryMinutesKey(skill: String) = "pet_dry_min:$skill"
     private const val BOSS_DRY_PREFIX = "boss_dry:"
     /** Won fights against a boss since its pet last hit. */
     fun bossDryKey(boss: String) = "$BOSS_DRY_PREFIX$boss"
@@ -220,6 +231,8 @@ object HiddenAchievements {
 
         val petId = info.skillPetId ?: return f
         if (info.isElder) return f
+        // Crafts started on 2.3.2+ record their actual rolls (one per minute of session time).
+        frames.last().takeIf { it.petRolls > 0 }?.let { last -> return onCraftPetRolls(f, info.skillName, petId, last.petRolls, last.petRollHits, now) }
         // Gathering frames roll once each; crafts pool their 60 rolls onto one frame, so a short
         // frame list counts as 60 rolls with any hit at the very end (never overstates luck).
         val perFrame = frames.size >= SKILL_ROLLS_PER_SESSION
@@ -229,7 +242,28 @@ object HiddenAchievements {
         val dryKey = skillDryKey(info.skillName)
         f = if (hits.isNotEmpty()) withStat(f, dryKey, 0L)
             else bump(f, dryKey, 1L, PET_HATER_SESSIONS, PET_HATER, now)
+        if (info.skillName in BATCH_ROLL_SKILLS) {
+            return advancePetGap(f, petId, rolls = 1L, hits = if (hits.isNotEmpty()) listOf(1L) else emptyList(), DEJA_VU_ROLLS, DEJA_VU, now)
+        }
         return advancePetGap(f, petId, rolls, hits, DEJA_VU_ROLLS, DEJA_VU, now)
+    }
+
+    /**
+     * A craft's recorded pet rolls: Deja Vu reads them like gathering minutes, and Pet Hater
+     * counts dry time in whole sessions (60 rolls), so short crafts can't farm either one.
+     */
+    private fun onCraftPetRolls(flags: PlayerFlags, skill: String, petId: String, rolls: Int, hits: List<Int>, now: Long): PlayerFlags {
+        val dryKey = skillDryKey(skill)
+        val minutesKey = craftDryMinutesKey(skill)
+        var f = if (hits.isNotEmpty()) {
+            withStat(withStat(flags, dryKey, 0L), minutesKey, 0L)
+        } else {
+            val minutes = stat(flags, minutesKey) + rolls
+            val sessions = minutes / SKILL_ROLLS_PER_SESSION
+            bump(withStat(flags, minutesKey, minutes % SKILL_ROLLS_PER_SESSION), dryKey, sessions, PET_HATER_SESSIONS, PET_HATER, now)
+        }
+        f = advancePetGap(f, petId, rolls.toLong(), hits.map { it.toLong() }, DEJA_VU_ROLLS, DEJA_VU, now)
+        return f
     }
 
     private fun onBossPetRoll(flags: PlayerFlags, info: SessionInfo, hit: Boolean, now: Long): PlayerFlags {

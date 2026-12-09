@@ -7,6 +7,30 @@ import kotlinx.serialization.Serializable
 // Deserialised sub-models stored inside Player's JSON columns
 // ---------------------------------------------------------------------------
 
+/**
+ * A saved combat loadout. [equipped] holds every combat slot (weapons and armor) at save
+ * time, null meaning the slot was empty. Loading skips gear no longer owned or not yet
+ * equippable and leaves that slot as it is.
+ */
+@Serializable
+data class GearPreset(
+    val name: String,
+    val equipped: Map<String, String?> = emptyMap(),
+    @SerialName("weapon_slot") val activeWeaponSlot: String? = null,
+    @SerialName("arrow") val arrowKey: String? = null,
+    @SerialName("spell") val spellName: String? = null,
+) {
+    companion object {
+        const val MAX_PRESETS = 10
+        const val MAX_NAME_LENGTH = 24
+    }
+}
+
+/** Gear sell protection treats as in use: per-style remembered armor plus saved gear loadouts. */
+fun PlayerFlags.sellProtectedLoadouts(): Map<String, Map<String, String?>> =
+    if (gearPresets.isEmpty()) armorLoadouts
+    else armorLoadouts + gearPresets.mapIndexed { i, preset -> "preset_$i" to preset.equipped }
+
 @Serializable
 data class PlayerFlags(
     @SerialName("current_hp") val currentHp: Int = 10,
@@ -28,6 +52,8 @@ data class PlayerFlags(
     @SerialName("ranged_loadout_arrow_key") val rangedLoadoutArrowKey: String? = null,
     /** Spell remembered for the magic style, auto-recorded/restored the same way as armorLoadouts. */
     @SerialName("magic_loadout_spell_name") val magicLoadoutSpellName: String? = null,
+    /** Named combat gear loadouts the player saved on the Gear tab, in display order. */
+    @SerialName("gear_presets") val gearPresets: List<GearPreset> = emptyList(),
     /** Global "start eating" threshold as % of max HP. Default 50 preserves the prior hardcoded behavior. */
     @SerialName("food_eat_threshold_pct") val foodEatThresholdPct: Int = 50,
     @SerialName("food_eat_order") val foodEatOrder: String = "descending",
@@ -196,6 +222,8 @@ data class PlayerFlags(
     @SerialName("compact_numbers") val compactNumbers: Boolean = false,
     /** Off = tabbed screens ignore swipes and only change tab when one is tapped (issue #2118). */
     @SerialName("swipe_between_tabs") val swipeBetweenTabs: Boolean = true,
+    /** Skill screen accents: "skill" (each skill its own colour), "category" (one per section) or "theme" (theme primary) (issue #2219). */
+    @SerialName("skill_color_mode") val skillColorMode: String = "skill",
     /** Nav bar badge dots for combat/skill prestige availability. */
     @SerialName("show_prestige_notifications") val showPrestigeNotifications: Boolean = true,
     /** Shop: bulk and manual sells always leave one of each item for collectors. */
@@ -272,6 +300,12 @@ data class PlayerFlags(
     @SerialName("tower_hp_bonus") val towerHpBonus: Int = 0,
     /** Infinite Tower: cumulative coin drop bonus % from milestones. */
     @SerialName("tower_coin_bonus_pct") val towerCoinBonusPct: Int = 0,
+    /** Infinite Tower: attack (and ranged/magic) levels from milestones, applied in the Tower only. */
+    @SerialName("tower_attack_bonus") val towerAttackBonus: Int = 0,
+    /** Infinite Tower: defense levels from milestones, applied in the Tower only. */
+    @SerialName("tower_defense_bonus") val towerDefenseBonus: Int = 0,
+    /** Character editor toggle for the Tower summit crown; only matters once it's earned. */
+    @SerialName("show_crown") val showCrown: Boolean = true,
     /** Seasonal Events: tokens earned so far per event id, toward that event's token_goal. */
     @SerialName("seasonal_tokens_by_event") val seasonalTokensByEvent: Map<String, Int> = emptyMap(),
     /** Game-day stamp (rolls at the daily reset hour) [seasonalBossTokensToday] counts for. */
