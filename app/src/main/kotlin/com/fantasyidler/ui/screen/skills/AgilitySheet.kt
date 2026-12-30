@@ -44,7 +44,7 @@ internal fun AgilitySheet(
     val context = LocalContext.current
     val scrollState = rememberScrollState()
     val currentAgilityLevel = XpTable.levelForXp(currentXp)
-    Column(Modifier.padding(bottom = 24.dp)) {
+    Column {
         val agilityCutMin = if (isIsle) 15 else 20
         val agilityFloorMin = if (isIsle) 45 else 40
         SkillSheetHeader(
@@ -66,6 +66,7 @@ internal fun AgilitySheet(
                         hasActiveSession = hasActiveSession,
                         isQueueFull      = isQueueFull,
                         questIndicators  = activeQuests["${Skills.AGILITY}:$key"] ?: emptyList(),
+                        queuedCount      = LocalQueuedActivities.current.count(Skills.AGILITY, key),
                         position         = rowPosition(index, rows.size),
                         onClick          = { onSelect(key) },
                     )

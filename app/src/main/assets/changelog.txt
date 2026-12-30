@@ -1,3 +1,89 @@
+v2.4.4
+• Pet Arena pet cards no longer squeeze the pet name into a thin column in languages with long button labels
+• XP blessing multipliers now show 3 decimals so the Church and session summary agree (e.g. ×1.575)
+• Batch crafts like arrows now show how many items a craft makes, e.g. "Makes 900 (60 crafts of 15)"
+• Slayer Foretell button now sits above the foretold tasks so it no longer moves after each tap
+• The Enchant tab now explains that the Ancient Signet can't be enchanted (thanks dsribalaji)
+• Tabs no longer bounce between pages on TV when a button or field gets remote focus
+• Blueprint run sheet now scrolls, so the Start button is reachable on Blueprints with many steps
+• German translations completed (thanks fulmeek)
+• French translations expanded (thanks widowild1)
+• Queued fights use the armor of the style they were queued with, even if you switch styles before they start
+• Queued Infinite Tower floors now use your chosen potion and combat picks
+
+v2.4.3
+• Blueprints: Runecrafting and Herblore steps can now use an ash
+• Blueprints: the run plan shows a time estimate for each step
+• Blueprints: clearer explanations of how runs and the stock toggle work
+• Blueprints: Mining steps now keep going until enough gems drop for later steps
+• Blueprints: copy a blueprint to a new one, and share or import blueprints as a code
+• Gender choices and the Lore Master's lore fragments can now be translated
+• Siege garrison and battle now show an evolved guard pet's current name
+
+v2.4.2
+• Hired workers can now scribe Enchanting scrolls and run Mercantile trade routes
+• New Blueprints: save production chains and run them for any amount from one queue slot (Skills tab, also for workers)
+• Awakened bosses now appear in the Bestiary with their kill counts and loot
+
+v2.4.1
+• Trials and Awakened bosses retuned against fully enchanted, Tempered endgame gear; they were far too easy
+• Ranged and magic now gain more damage from Empowered enchants and Tempering, so all three styles keep pace at the top end
+• Elven and Dragonbone Longbows gain defense to make up for having no shield
+• Awakened Void Reaver is stronger, and the Awakened Dragonbone Longbow's defense is lower
+• Warded now also strikes back on glancing blows, and Second Chance no longer dodges it
+• Untouchable now allows 120 stolen items instead of 130
+• The Armory now shows where to get the Dragonbone Longbow and the Awakened items
+• You can swipe between the Trials tabs
+• Fights and dungeons queued from the Combat tab now show the same time and XP as ones repeated from Home
+
+v2.4.0
+• Trials (Hard Mode): the 12 story dungeons rebuilt as an endgame ladder, found under the Tower on the Combat tab
+• Each rung has its own twist, like imps that dodge arrows, enemies that rise again or a style that deals no damage today
+• Clear a rung 30 times (survive and hit the kill target) to earn its Conqueror's Mark and open the next
+• Tempering: Whetstones from the Trials raise a weapon or armor piece's bonuses by up to 30%, and stack with enchants
+• Awakened bosses: burn an Effigy from a normal kill to fight a far stronger King Black Dragon, Demon Lord, Kraken, Vault Guardian, Gothic Ember or Void Sovereign
+• Each Awakened boss is weak to one combat style and drops a Core that awakens one of its best items
+• Boss gems: socket them into Tempered III gear for extra stats
+• New gear: the Dragonbone Longbow and Wyrmfang arrows
+• New pet: Nullwing, which makes your sessions up to 2 minutes shorter
+• New titles Unbroken and Awakened Godslayer, 8 Trials achievements and 5 hidden ones
+• The race change warning no longer says your old race's upgrades get refunded; they stay active, as they always have
+• Daily and weekly automatic backups no longer sometimes save twice a few seconds apart around 5am
+• The siege Mage Tower now lasts as long as the Archer Tower; its supply counts spells instead of runes, so pricier spells no longer run dry early
+• Best available for the siege Mage Tower no longer stocks nothing when you hold a few runes of a stronger spell than you can cast
+
+v2.3.8
+• Runecrafting no longer freezes or crashes with very large amounts of rune essence
+• Boss chains and queued sessions no longer lose time when you open the app after a long time away
+• Inn worker crafting pages now scroll, so Add to Queue is reachable on smaller screens
+
+v2.3.7
+• Queueing a Slayer task with no food now shows the same no-food warning as the Combat screen
+• Enchanting scroll cards now show quest icons like every other skill
+• The New Enchant pop-up now shows roll ranges boosted by Mastery
+• Batch and rune crafting quick buttons are back to 1, 60 and 180 crafts
+• Dungeon cards keep their size while survival ratings load, so taps land on the right dungeon
+• Boss fight chains now keep fighting back to back while the app is closed
+• Activities already in your queue or running now show a ⏳ marker in skill lists, dungeons and bosses, with a count on the Skills tab
+• Translation updates for Czech, German, Italian, Russian and Ukrainian
+
+v2.3.6
+• Achievements now stay unlocked once earned, even when new content is added
+• Enchant rolls now give every value in the range equal odds
+• Rune, arrow and nail pickers now count items made, and run just enough crafts for your selected ash
+• Changing the daily reset time no longer resets dailies, weeklies or daily limits; the new time applies from the next reset
+
+v2.3.5
+• Enchanting scrolls scribe much faster, and every scroll quest asks for a third as many scrolls
+• Skipping a Slayer task and claiming a seasonal XP boost now need a short hold, so a stray tap can't spend them
+• Siege warbands crowd right up to the wall instead of the back rows hanging back, and fallen attackers no longer vanish and reappear before dying
+
+v2.3.4
+• Enchanting scrolls take much longer to scribe, so reaching 99 now takes about as long as Runecrafting
+• The Rime Wyrm now has boss art
+• Skill menus no longer leave empty space below the list (thanks Am3lia-dev!)
+• German translation is now complete (thanks fulmeek!), plus Russian, Italian and Spanish updates (thanks jmmartinell!)
+
 v2.3.3
 • Fixed Go to skill on enchanting quests and the Enchanters' Guild taking over the Quests or Home tab
 • Collect messages now include the Emerald sigil loot bonus, and quests count those extra items

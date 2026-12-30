@@ -107,6 +107,7 @@ def add_static_pages():
             ("enemies", PageInfo("Enemies", "Enemies.md", gen_enemies)),
             ("spells", PageInfo("Spells", "Spells.md", gen_spells)),
             ("mercenaries", PageInfo("Mercenary Camp", "Mercenaries.md", gen_mercenaries)),
+            ("trials", PageInfo("Trials (Hard Mode)", "Trials.md", gen_trials)),
         ]],
         ["Town", False, [
             ("shop", PageInfo("Shop", "Shop.md", gen_shop)),
@@ -224,7 +225,7 @@ def add_player_guides():
     guide_to_generator: dict[str, tuple[str, Callable[[str], str]]] = {}
     for gid, (gtitle, author, last_updated, images, page_links, related_pages, custom_generator) in guides.items():
         if custom_generator:
-            gen = lambda i=gid: custom_generator(get_template(f"guides/{i}"))
+            gen = lambda i=gid, cg=custom_generator: cg(get_template(f"guides/{i}"))
         else:
             gen = lambda guide_id=gid, i=frozenset(images), pl=frozenset(page_links): _gen_guide_content(guide_id, i, pl)
 
@@ -1482,6 +1483,9 @@ def gen_expedition(entry: dict) -> str:
     requires_str = f"\n**Requires:** {link(req)} unlocked first" if req else ""
     unlock = entry.get("unlock_dungeon")
     unlock_str = f"\n**Unlocks:** {link(unlock)}" if unlock else ""
+    ncpf = entry.get("note_chance_per_frame", 0)
+    num_frames = 60
+    drop_rate = 100 * (1 - (1 - ncpf) ** num_frames)
     return get_template("miscellaneous/expedition").format(
         name=expedition_name(entry["name"]),
         skill=link(entry["skill"]),
@@ -1493,6 +1497,7 @@ def gen_expedition(entry: dict) -> str:
         drop_table=table(["Level", "Possible Drops"], drop_rows),
         notes_list=notes,
         note_threshold=entry.get("note_threshold", 5),
+        drop_rate=f"{drop_rate:.1f}%",
     )
 
 
@@ -1947,9 +1952,11 @@ _ACHIEVEMENT_GROUPS = {
               ("tower_floor_250", "👑"), ("tower_all_milestones", "🌟")],
     "Enchanting": [("enchant_first", "✨"), ("enchant_perfect", "💫"), ("enchant_full_armor", "🛡️"), ("enchant_legendary", "🌟"),
                    ("enchant_second_line", "🔱"), ("enchant_99", "📜")],
+    "Trials": [("trials_first_mark", "🏅"), ("trials_unbroken", "🏆"), ("trials_tempered", "⚒️"), ("trials_forged_anew", "🔨"),
+               ("trials_awakened", "🌅"), ("trials_awakened_godslayer", "👑"), ("trials_voidbreaker", "🌌"), ("trials_set_in_stone", "💎")],
 }
 # Mirrored from HiddenAchievements.ALL
-_HIDDEN_ACHIEVEMENT_COUNT = 30
+_HIDDEN_ACHIEVEMENT_COUNT = 35
 
 
 def gen_achievements() -> str:
@@ -2276,7 +2283,7 @@ def gen_sieges() -> str:
                 return STRINGS.get_string("siege_defense_spike_pit", siege["spike_pit"][tier - 1]["traps"])
             case "siege_mage_tower":
                 t = siege["mage_tower"][tier - 1]
-                return STRINGS.get_string("siege_defense_mage_tower", t["attacks"], t["accuracy_bonus"]) + f", {t['supply_cap']:,} runes per siege"
+                return STRINGS.get_string("siege_defense_mage_tower", t["attacks"], t["accuracy_bonus"]) + f", {t['supply_cap']:,} spells per siege"
         return ""
 
     defense_order = ["siege_walls", "siege_barracks", "siege_archer_tower", "siege_oil_cauldron", "siege_spike_pit", "siege_mage_tower"]
@@ -2527,6 +2534,8 @@ def gen_titles() -> str:
             "arena_champion", "first_beast_slayer",
             "siege_watchman", "siege_warden", "siege_bulwark", "siege_lord_protector",
             "tower_skybound", "tower_sovereign",
+            # Mirrored from HardMode.TITLE_UNBROKEN / TITLE_AWAKENED_GODSLAYER
+            "unbroken", "awakened_godslayer",
         ]],
     ]
     other_table = table(["Title", "Requirement"], other_rows)
@@ -2535,6 +2544,97 @@ def gen_titles() -> str:
         skill_table=skill_table,
         guild_table=guild_table,
         other_table=other_table,
+    )
+
+
+# Mirrored from data/model/HardMode.kt and Tempering.kt
+_HARD_LADDER = ["farm", "imp_cavern", "goblin_cave", "spider_den", "bandit_camp", "undead_crypt", "fortress_ruins",
+                "orc_stronghold", "volcanic_depths", "dragon_lair", "infernal_stronghold", "ancient_temple"]
+_HARD_MARK_CLEARS = 30
+_TEMPER_PCT, _TEMPER_MAX_TIER = 10, 3
+_TEMPER_STONES = ["cinder_whetstone", "forgefire_whetstone", "starsteel_whetstone"]
+# boss key, effigy, core, gem, base item, Awakened item, gem bonus text
+_AWAKENED = [
+    ("king_black_dragon", "dragon_effigy", "wyrm_core", "ammolite", "dragonbone_longbow", "awakened_dragonbone_longbow", "+6 ranged strength"),
+    ("demon_lord", "demon_effigy", "hellfire_core", "jade", "amulet_of_fury", "awakened_amulet_of_fury", "+6 attack"),
+    ("kraken", "kraken_effigy", "abyssal_core", "abyssal_pearl", "trident_of_the_seas", "awakened_trident_of_the_seas", "+3 magic damage"),
+    ("the_vault_guardian", "vault_effigy", "gilded_core", "opal", "gilded_platebody", "awakened_gilded_platebody", "+2 Hitpoints levels (armor only)"),
+    ("balrog", "balrog_effigy", "ember_core", "sunstone", "balrog_whip", "awakened_balrog_whip", "+6 strength"),
+    ("void_sovereign", "void_effigy", "void_core", "tanzanite", "void_reaver", "awakened_void_reaver", "+15 defence"),
+]
+
+
+def _chance(c: float) -> str:
+    return f"1/{round(1 / c):,}" if c < 0.05 else f"{round(c * 100)}%"
+
+
+def gen_trials() -> str:
+    awakened = load("raid_bosses_awakened.json")
+    equip = load("equipment.json")
+    assert isinstance(awakened, dict) and isinstance(equip, dict)
+
+    ladder_rows = []
+    for i, key in enumerate(_HARD_LADDER):
+        d = load(f"dungeons_hard/hard_{key}.json")
+        assert isinstance(d, dict)
+        affix = d["affix"]["type"]
+        drops = ", ".join(f"{item_name(r['item'])} ({_chance(r['chance'])})" for r in d["rare_drops"])
+        ladder_rows.append([str(i + 1), dungeon_name(key), STRINGS.get_string(f"hard_affix_{affix}_name"),
+                            STRINGS.get_string(f"hard_affix_{affix}_desc"), f"{d['clear_kills']:,}", drops])
+    ladder_table = table(["Rung", "Dungeon", "Affix", "What it does", "Kill target", "Clear drops"], ladder_rows)
+
+    temper_rows = [[f"Tempered {'I' * t if t < 4 else t}", item_name(_TEMPER_STONES[t - 1]), f"Rungs {4 * t - 3} to {4 * t}", f"+{_TEMPER_PCT * t}%"]
+                   for t in range(1, _TEMPER_MAX_TIER + 1)]
+    temper_table = table(["Tier", "Whetstone", "Found in", "Item bonuses"], temper_rows)
+
+    def mechanics(m: dict) -> str:
+        parts = []
+        if m.get("enrage_minute"): parts.append(f"enrages from minute {m['enrage_minute']}")
+        if m.get("add_every_minutes"): parts.append(f"minions every {m['add_every_minutes']} min heal it until killed")
+        if m.get("burst_every_attacks"): parts.append(f"crushing blow every {m['burst_every_attacks']} attacks that can't be dodged")
+        for ph in m.get("phases", []): parts.append(f"resists {ph['resist_style']} below {ph['below_hp_pct']}% HP")
+        return "; ".join(parts).capitalize()
+
+    boss_rows = []
+    for key, effigy, core, gem, *_ in _AWAKENED:
+        b = awakened[f"awakened_{key}"]
+        m = b["awakened"]
+        drops = ", ".join(f"{item_name(r['item'])} ({_chance(r['chance'])})" for r in b["rare_drops"])
+        if b.get("pet"): drops += f", {b['pet']['display_name']} pet ({_chance(b['pet']['chance'])})"
+        boss_rows.append([boss_name(f"awakened_{key}"), (m.get("weak_style") or "none").capitalize(), mechanics(m),
+                          f"{b['hp']:,}", item_name(effigy), drops])
+    boss_table = table(["Boss", "Weak to", "Mechanics", "HP", "Costs", "Drops"], boss_rows)
+
+    stats = [("attack_bonus", "Atk"), ("strength_bonus", "Str"), ("defense_bonus", "Def"), ("ranged_attack_bonus", "Rng atk"),
+             ("ranged_strength_bonus", "Rng str"), ("magic_attack_bonus", "Mag atk"), ("magic_damage_bonus", "Mag dmg")]
+
+    def stat_text(item: dict) -> str:
+        return ", ".join(f"{label} {item[k]}" for k, label in stats if item.get(k))
+
+    item_rows = [[item_name(up), f"{item_name(core)} + {item_name(base)}", stat_text(equip[base]), stat_text(equip[up])]
+                 for key, _, core, _, base, up, _ in _AWAKENED]
+    item_table = table(["Awakened item", "Crafted from", "Base stats", "Awakened stats"], item_rows)
+
+    gem_rows = [[item_name(gem), boss_name(f"awakened_{key}"), bonus] for key, _, _, gem, _, _, bonus in _AWAKENED]
+    gem_table = table(["Gem", "Dropped by", "Bonus in a socket"], gem_rows)
+
+    pet = awakened["awakened_void_sovereign"]["pet"]
+    return get_template("combat/trials").format(
+        main_story_link=link("main_story", "main story"),
+        mark_clears=_HARD_MARK_CLEARS,
+        ladder_table=ladder_table,
+        temper_pct=_TEMPER_PCT,
+        temper_max_pct=_TEMPER_PCT * _TEMPER_MAX_TIER,
+        enchanting_link=link("enchanting"),
+        temper_table=temper_table,
+        weak_mult=awakened["awakened_king_black_dragon"]["awakened"]["weak_mult"],
+        boss_table=boss_table,
+        item_table=item_table,
+        gem_table=gem_table,
+        nullwing_chance=_chance(pet["chance"]),
+        pet_arena_link=link("pet_arena"),
+        achievements_link=link("achievements"),
+        titles_link=link("titles"),
     )
 
 
@@ -2766,10 +2866,92 @@ def gen_guide_the_infinite_tower(guide: str) -> str:
         combat_basics=link("combat_basics"),
     )
     return content.format(table_of_contents=f"## Table of contents\n\n{gen_table_of_contents(content)}")
+    
+
+def gen_guide_tower_odds_sim(guide: str) -> str:
+    cooking_data = load("recipes/cooking.json")    # Bring in food entries
+    enemies_data = load("enemies.json")            # Bring in enemy stats
+    food_map_placeholder = "{FOOD_MAP}"            # Placeholder in md file
+    enemies_placeholder  = "{ENEMIES}"             # Placeholder in md file
+
+    # -----------------------------------------------------------------
+    # OPTIMIZATION: Define and use the list of valid tower enemies,
+    # reducing website bandwidth
+    # Source of this list is from simulator/TowerScaling.kt
+    TOWER_ENEMIES = {
+        "goblin", "skeleton", "zombie",
+        "orc_warrior", "dark_wizard", "bandit",
+        "cave_troll", "shadow_beast", "demon",
+        "forge_demon", "shadow_assassin", "abyssal_leech",
+        "void_stalker", "void_guardian", "abyssal_lord",
+        "void_archon", "eternal_sentinel"
+    }
+    
+    # Create the food map in the same format as the original JS
+    food_map_data = {}
+    for food_key, attributes in cooking_data.items():
+        healing_value = attributes.get("healing_value")
+        if healing_value is not None:
+            food_map_data[food_key] = {"heal": healing_value}
+    items = []
+    for key, data in food_map_data.items():
+        items.append(f'"{key}": {{ heal: {data["heal"]} }}')
+    food_map = "{" + ", ".join(items) + "}"
+
+    # Create the enemy data in the same format as the original JS 
+    new_enemies_data = {}
+    def to_camel_case(snake_str):
+        components = snake_str.split('_')
+        return components[0] + ''.join(x.title() for x in components[1:])
+    for enemy_id, data in enemies_data.items():
+        # --- FILTERING LOGIC APPLIED HERE ---
+        if enemy_id not in TOWER_ENEMIES:
+            continue
+        combat_stats = data.get("combat_stats", {})
+        defensive_stats = data.get("defensive_stats", {})
+        transformed_entry = {
+            "hp": data.get("hp"),
+            "combat": {},
+            "defensive": {}
+        }
+        for key, value in combat_stats.items():
+            camel_key = to_camel_case(key)
+            transformed_entry["combat"][camel_key] = value
+        for key, value in defensive_stats.items():
+            camel_key = to_camel_case(key)
+            transformed_entry["defensive"][camel_key] = value
+        new_enemies_data[enemy_id] = transformed_entry
+    entry_strings = []
+    for enemy_id, entry in new_enemies_data.items():
+        combat_str_parts = [f'{k}: {v}' for k, v in entry['combat'].items()]
+        combat_str = "{" + ", ".join(combat_str_parts) + "}"
+        defensive_str_parts = [f'{k}: {v}' for k, v in entry['defensive'].items()]
+        defensive_str = "{" + ", ".join(defensive_str_parts) + "}"
+        enemy_entry_str = (
+            f'"{enemy_id}": {{ hp: {entry["hp"]}, combat: {combat_str}, defensive: {defensive_str} }}'
+        )
+        entry_strings.append(enemy_entry_str)
+    enemies_string = "{" + ", ".join(entry_strings) + "}"
+            
+    # Replace the food map placeholder with the food map
+    parts = guide.split(food_map_placeholder, 1)
+    before_placeholder  = parts[0]
+    after_placeholder   = parts[1]
+    guide = before_placeholder + food_map + after_placeholder
+    
+    # Replace the enemies data placeholder with the enemies data
+    parts = guide.split(enemies_placeholder, 1)
+    before_placeholder  = parts[0]
+    after_placeholder   = parts[1]    
+    guide = before_placeholder + enemies_string + after_placeholder
+
+    # Can simply return the updated guide string, the rest of the formatting is handled by other functions        
+    return guide
 
 
 PLAYER_GUIDE_GENERATORS: dict[str, Callable[[str], str]] = {
     "the_infinite_tower": gen_guide_the_infinite_tower,
+    "tower_odds_sim": gen_guide_tower_odds_sim,
 }
 
 # Example player guides

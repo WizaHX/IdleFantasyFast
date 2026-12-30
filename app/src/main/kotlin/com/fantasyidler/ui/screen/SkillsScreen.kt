@@ -1,6 +1,6 @@
 package com.fantasyidler.ui.screen
 
-import com.fantasyidler.ui.theme.LocalTabSwipeEnabled
+import com.fantasyidler.ui.theme.TabPager
 import android.content.Context
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -50,6 +49,8 @@ import androidx.compose.material3.MaterialTheme
 import com.fantasyidler.ui.components.rowPosition
 import com.fantasyidler.ui.components.RowGroupPosition
 import androidx.compose.foundation.lazy.itemsIndexed
+import com.fantasyidler.ui.screen.skills.LocalQueuedActivities
+import com.fantasyidler.ui.screen.skills.QueuedIndicator
 import com.fantasyidler.ui.screen.skills.SkillIconTile
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.BorderStroke
@@ -234,8 +235,9 @@ fun SkillsScreen(
             return@Scaffold
         }
 
-        // Elder Isle hides the Expeditions tab entirely (mainland-only content). One page instead of two.
-        val pageCount = if (state.onElderIsle) 1 else 2
+        // Elder Isle hides the Expeditions tab entirely (mainland-only content); Blueprints is last on both sides.
+        val pageCount = if (state.onElderIsle) 2 else 3
+        val blueprintsPage = pageCount - 1
         var savedPage by rememberSaveable { mutableIntStateOf(0) }
         val effectiveInitialPage = savedPage.coerceAtMost(pageCount - 1)
         val pagerState = rememberPagerState(initialPage = effectiveInitialPage, pageCount = { pageCount })
@@ -245,7 +247,7 @@ fun SkillsScreen(
         LaunchedEffect(pagerState.currentPage) { savedPage = pagerState.currentPage }
         val scope = rememberCoroutineScope()
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            if (!state.onElderIsle) {
+            run {
                 TabRow(selectedTabIndex = pagerState.currentPage) {
                     val prestigeReadyCount = if (!state.showPrestigeNotifications) 0
                         else NON_COMBAT_PRESTIGE_SKILLS.count { it in state.prestigeReadySkills }
@@ -261,16 +263,25 @@ fun SkillsScreen(
                             )
                         },
                     )
+                    if (!state.onElderIsle) {
+                        Tab(
+                            selected = pagerState.currentPage == 1,
+                            onClick  = { scope.launch { pagerState.animateScrollToPage(1) } },
+                            text     = { Text(stringResource(R.string.nav_expeditions)) },
+                        )
+                    }
                     Tab(
-                        selected = pagerState.currentPage == 1,
-                        onClick  = { scope.launch { pagerState.animateScrollToPage(1) } },
-                        text     = { Text(stringResource(R.string.nav_expeditions)) },
+                        selected = pagerState.currentPage == blueprintsPage,
+                        onClick  = { scope.launch { pagerState.animateScrollToPage(blueprintsPage) } },
+                        text     = { Text(stringResource(R.string.blueprints_title)) },
                     )
                 }
             }
             val skillsListState = rememberLazyListState()
-            HorizontalPager(state = pagerState, modifier = Modifier.weight(1f), userScrollEnabled = LocalTabSwipeEnabled.current) { page ->
-                if (page == 1 && !state.onElderIsle) {
+            TabPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
+                if (page == blueprintsPage) {
+                    BlueprintsContent()
+                } else if (page == 1) {
                     ExpeditionsScreen(viewModel = expeditionsViewModel, showTitle = false)
                 } else {
                     SkillsTabContent(
@@ -386,7 +397,7 @@ fun SkillActivitySheet(
                 )
             }
             val sheetInfo = rememberSkillSheetInfo(sheet, state, viewModel, craftingViewModel)
-            CompositionLocalProvider(LocalSkillSheetInfo provides sheetInfo) {
+            CompositionLocalProvider(LocalSkillSheetInfo provides sheetInfo, LocalQueuedActivities provides state.queuedActivities) {
             ScaledSheetContent(sheetState) {
                 when (sheet) {
                     is SheetState.Mining -> MiningSheet(
@@ -851,6 +862,7 @@ private fun SkillsTabContent(
                 blessingXpPct  = state.blessingXpPct,
                 guildDailyOpen = state.showQuestDots && state.sheetQuests[key]?.any { !it.claimed && !(it.source == SheetQuestSource.GUILD && it.guildMaxed) } == true,
                 questIndicators = state.timedQuestsBySkill[key] ?: emptyList(),
+                queuedCount    = state.queuedActivities.countForSkill(key),
             )
         }
 
@@ -883,6 +895,7 @@ private fun SkillsTabContent(
                 onOpenPrestige = { onNavigateToPrestige(key) },
                 guildDailyOpen = state.showQuestDots && state.sheetQuests[key]?.any { !it.claimed && !(it.source == SheetQuestSource.GUILD && it.guildMaxed) } == true,
                 questIndicators = state.timedQuestsBySkill[key] ?: emptyList(),
+                queuedCount    = state.queuedActivities.countForSkill(key),
             )
         }
 
@@ -908,6 +921,7 @@ private fun SkillsTabContent(
                 onOpenPrestige = { onNavigateToPrestige(key) },
                 guildDailyOpen = !state.onElderIsle && state.showQuestDots && state.sheetQuests[key]?.any { !it.claimed && !(it.source == SheetQuestSource.GUILD && it.guildMaxed) } == true,
                 questIndicators = if (state.onElderIsle) emptyList() else state.timedQuestsBySkill[key] ?: emptyList(),
+                queuedCount    = state.queuedActivities.countForSkill(key),
             )
         }
 
@@ -1085,6 +1099,8 @@ internal fun SkillRow(
     guildDailyOpen: Boolean = false,
     /** Timed quest indicators (daily/weekly/guild daily) shown next to the skill name. */
     questIndicators: List<QuestIndicator> = emptyList(),
+    /** Queued or running sessions for this skill (discussion #1568). */
+    queuedCount: Int = 0,
     position: RowGroupPosition = RowGroupPosition.SINGLE,
 ) {
     val context  = LocalContext.current
@@ -1162,6 +1178,7 @@ internal fun SkillRow(
                         modifier   = Modifier.weight(1f, fill = false).basicMarquee(),
                     )
                     QuestIndicatorIcons(questIndicators)
+                    QueuedIndicator(queuedCount)
                     if (prestigeLevel > 0) {
                         Text(
                             text       = if (isPrestigeMaxed) stringResource(R.string.skills_prestige_max, prestigeLevel)

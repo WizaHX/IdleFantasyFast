@@ -17,6 +17,7 @@ import com.fantasyidler.data.json.DungeonData
 import com.fantasyidler.data.json.EnemyData
 import com.fantasyidler.data.json.EquipmentData
 import com.fantasyidler.data.json.SpellData
+import com.fantasyidler.data.model.HardMode
 import com.fantasyidler.data.model.EquipSlot
 import com.fantasyidler.data.model.GearPreset
 import com.fantasyidler.data.model.MainStory
@@ -30,6 +31,7 @@ import com.fantasyidler.data.model.SkillSession
 import com.fantasyidler.data.model.Skills
 import com.fantasyidler.repository.BoostRepository
 import com.fantasyidler.repository.ChurchRepository
+import com.fantasyidler.repository.predictionXpMult
 import com.fantasyidler.repository.blessingPrayerCapeMult
 import com.fantasyidler.repository.DailyQuestRepository
 import com.fantasyidler.repository.FoodReservation
@@ -148,6 +150,7 @@ data class CombatUiState(
      *  full set is assembled. Matches the story chain's IV.2 requirement. */
     val hasFullElderSet: Boolean = false,
     val isQueueFull: Boolean = false,
+    val queuedActivities: QueuedActivities = QueuedActivities(),
     /** Today's hireable raid mercenaries (rotates at the daily reset). */
     val mercPool: List<MercenaryData> = emptyList(),
     /** Mercenaries currently under contract (max 3). */
@@ -404,6 +407,7 @@ class CombatViewModel @Inject constructor(
                 onElderIsle             = flags.onElderIsle,
                 hasFullElderSet         = ELDER_PIECE_KEYS.all { (inventory[it] ?: 0) >= 1 },
                 isQueueFull             = flags.sessionQueue.size >= playerRepo.maxQueueSize(flags),
+                queuedActivities        = QueuedActivities.from(flags, session),
                 mercPool                = mercRepo.dailyPool(flags),
                 hiredMercs              = mercRepo.activeContracts(flags).map { (m, h) -> MercContract(m, h.expiresAt) },
             )
@@ -463,7 +467,10 @@ class CombatViewModel @Inject constructor(
         viewModelScope.launch { mercRepo.dismiss(mercId) }
     }
 
-    val enemyMap: Map<String, EnemyData> by lazy { gameData.enemies }
+    val enemyMap: Map<String, EnemyData> by lazy { gameData.combatEnemies }
+
+    /** Hard Mode Awakened bosses, so a running Awakened fight's banner finds its boss. */
+    val awakenedBossList: List<BossData> by lazy { gameData.awakenedBosses.values.toList() }
 
     val foodHealValues: Map<String, Int> by lazy { gameData.foodHealValues }
 
@@ -616,6 +623,8 @@ class CombatViewModel @Inject constructor(
 
     fun startDungeonSession(dungeonKey: String, bypassFoodWarning: Boolean = false) {
         viewModelScope.launch {
+            // Hard rungs open in order; the Trials screen only offers open ones, this is the backstop.
+            if (HardMode.isHard(dungeonKey) && !HardMode.isUnlocked(playerRepo.getHardModeState(), dungeonKey)) return@launch
             val repeatCount = _extra.value.selectedDungeonRepeatCount.coerceIn(1, MAX_DUNGEON_REPEAT_COUNT)
             if (sessionRepo.getActiveSession() != null) {
                 val dungeonName = GameStrings.dungeonName(context, dungeonKey)
@@ -664,13 +673,15 @@ class CombatViewModel @Inject constructor(
                     potionKey     = queuedPotionKey,
                     petsJson      = player.pets,
                 )
+                val dungeonXpMult = queueXpMult(player, dungeonFlags)
                 val enqueued = playerRepo.enqueueAction(
                     QueuedAction(
                         skillName           = "combat",
                         activityKey         = dungeonKey,
                         skillDisplayName    = dungeonName,
                         estimatedDurationMs = if (isIsle) SkillSimulator.elderSessionDurationMs(agility, gameData.sessionSpeedReductionOverride ?: 0f) else SkillSimulator.sessionDurationMs(agility, boostRepo.sessionFloorReductionMin(dungeonFlags), townRepo.playerSessionDurationMultiplier(dungeonFlags)),
-                        estimatedXpGain     = previewXp,
+                        estimatedXpGain     = (previewXp * dungeonXpMult).toLong(),
+                        xpBoostMultAtQueue  = dungeonXpMult,
                         equippedSnapshot    = player.equipped,
                         arrowsKey           = _extra.value.selectedArrowKey ?: dungeonFlags.equippedArrows,
                         spellName           = queuedSpell?.name ?: dungeonFlags.activeSpell,
@@ -708,7 +719,7 @@ class CombatViewModel @Inject constructor(
 
             _extra.update { it.copy(startingSession = true, selectedDungeon = null, selectedDungeonRepeatCount = 1) }
             try {
-                val dungeon   = gameData.dungeons[dungeonKey] ?: error("Unknown dungeon: $dungeonKey")
+                val dungeon   = gameData.combatDungeon(dungeonKey) ?: error("Unknown dungeon: $dungeonKey")
                 val player    = playerRepo.getOrCreatePlayer()
                 val mainlandLevels: Map<String, Int> = json.decodeFromString(player.skillLevels)
                 val flags: PlayerFlags = json.decodeFromString(player.flags)
@@ -814,8 +825,8 @@ class CombatViewModel @Inject constructor(
                 val mainlandChronosDirect = townRepo.playerSessionDurationMultiplier(flags)
 
                 val result = CombatSimulator.simulateDungeon(
-                    dungeon             = dungeon,
-                    enemies             = gameData.enemies,
+                    dungeon             = HardMode.forStart(dungeon, playerRepo.gameDay(flags.dailyResetHour)),
+                    enemies             = gameData.combatEnemies,
                     playerAttack        = (levels[Skills.ATTACK]    ?: 1) + boostRepo.combatStatBonus(Skills.ATTACK, flags, levels[Skills.ATTACK] ?: 1),
                     playerStrength      = (levels[Skills.STRENGTH]  ?: 1) + boostRepo.combatStatBonus(Skills.STRENGTH, flags, levels[Skills.STRENGTH] ?: 1),
                     playerDefence       = (levels[Skills.DEFENSE]   ?: 1) + totalDefenseBonus + boostRepo.combatStatBonus(Skills.DEFENSE, flags, levels[Skills.DEFENSE] ?: 1),
@@ -901,13 +912,19 @@ class CombatViewModel @Inject constructor(
 
     fun startBossSession(bossKey: String) {
         viewModelScope.launch {
+            // Awakened fights cost an Effigy each; say so up front instead of queueing a dud.
+            HardMode.awakenedByKey(bossKey)?.let { aw ->
+                if ((playerRepo.getInventory()[aw.effigy] ?: 0) <= 0) {
+                    _extra.update { it.copy(snackbarMessage = context.withAppLocale().getString(R.string.awakened_need_effigy, GameStrings.itemName(context, aw.effigy))) }
+                    return@launch
+                }
+            }
             val repeatCount = _extra.value.selectedBossRepeatCount.coerceIn(1, MAX_BOSS_REPEAT_COUNT)
             if (sessionRepo.getActiveSession() != null) {
                 // No food warning here by design (pre-existing; JD-A-002): boss starts
                 // never warned. The sim input below reserves honestly, and a starved
                 // run simply loses and stops the chain.
                 val bossName     = GameStrings.bossName(context, bossKey)
-                val bossMs       = (gameData.bosses[bossKey]?.durationMinutes ?: 1) * 60_000L
                 val queuedPlayer = playerRepo.getOrCreatePlayer()
                 val queuedFlags: PlayerFlags          = json.decodeFromString(queuedPlayer.flags)
                 val queuedEquipped: Map<String, String?> = json.decodeFromString(queuedPlayer.equipped)
@@ -921,6 +938,16 @@ class CombatViewModel @Inject constructor(
                 // remembered choice as selected while starting silently ignores it (issue #1186).
                 val bossMainlandLevels: Map<String, Int> = json.decodeFromString(queuedPlayer.skillLevels)
                 val bossQueuedLevels = if (queuedFlags.onElderIsle) bossMainlandLevels.mapValues { queuedFlags.elderSkillLevels[it.key] ?: 1 } else bossMainlandLevels
+                // Same agility-scaled frames as a direct start, so a fight queued here shows the
+                // same time as one re-queued with Repeat.
+                val bossMs = (gameData.combatBoss(bossKey)?.durationMinutes ?: 1) * directBossFrameMs(
+                    isElder           = queuedFlags.onElderIsle,
+                    elderAgility      = queuedFlags.elderSkillLevels[Skills.AGILITY] ?: 1,
+                    mainlandAgility   = bossMainlandLevels[Skills.AGILITY] ?: 1,
+                    floorReductionMin = boostRepo.sessionFloorReductionMin(queuedFlags),
+                    chronosMultiplier = townRepo.playerSessionDurationMultiplier(queuedFlags),
+                )
+                val bossXpMult = queueXpMult(queuedPlayer, queuedFlags)
                 val bossQueuedSpell = resolveSpell(_extra.value.selectedSpell, queuedFlags, bossQueuedLevels[Skills.MAGIC] ?: 1)
                 val bossQueuedWeapon = queuedEquipped[bossWeaponSlot]?.let { gameData.equipment[it] }
                 val bossQueuedPotionKey = _extra.value.selectedPotionKey ?: queuedFlags.activePotionKey?.takeIf { (queuedInventory[it] ?: 0) > 0 }
@@ -940,7 +967,8 @@ class CombatViewModel @Inject constructor(
                         activityKey         = bossKey,
                         skillDisplayName    = bossName,
                         estimatedDurationMs = bossMs,
-                        estimatedXpGain     = bossPreviewXp,
+                        estimatedXpGain     = (bossPreviewXp * bossXpMult).toLong(),
+                        xpBoostMultAtQueue  = bossXpMult,
                         equippedSnapshot    = queuedPlayer.equipped,
                         arrowsKey           = _extra.value.selectedArrowKey ?: queuedFlags.equippedArrows,
                         spellName           = if (bossQueuedWeapon?.combatStyle == "magic" && bossQueuedSpell != null) bossQueuedSpell.name else queuedFlags.activeSpell,
@@ -964,7 +992,7 @@ class CombatViewModel @Inject constructor(
             }
             _extra.update { it.copy(startingSession = true, selectedBoss = null, selectedBossRepeatCount = 1) }
             try {
-                val boss    = gameData.bosses[bossKey] ?: error("Unknown boss: $bossKey")
+                val boss    = gameData.combatBoss(bossKey) ?: error("Unknown boss: $bossKey")
                 val player  = playerRepo.getOrCreatePlayer()
                 val mainlandLevels: Map<String, Int> = json.decodeFromString(player.skillLevels)
                 val flags: PlayerFlags = try { json.decodeFromString(player.flags) } catch (_: Exception) { PlayerFlags() }
@@ -1093,6 +1121,11 @@ class CombatViewModel @Inject constructor(
                     elderSpeedReduction = gameData.sessionSpeedReductionOverride ?: 0f,
                 )
                 val bossDurationMs = boss.durationMinutes * frameMs
+                if (!playerRepo.consumeEffigy(bossKey)) {
+                    val effigy = HardMode.awakenedByKey(bossKey)?.effigy.orEmpty()
+                    _extra.update { it.copy(startingSession = false, snackbarMessage = context.withAppLocale().getString(R.string.awakened_need_effigy, GameStrings.itemName(context, effigy))) }
+                    return@launch
+                }
                 sessionRepo.startSession(
                     skillName        = "boss",
                     activityKey      = bossKey,
@@ -1373,10 +1406,7 @@ class CombatViewModel @Inject constructor(
     // ------------------------------------------------------------------
 
     /** Arrow tiers from best to worst (for picking the strongest available). */
-    private val ARROW_TIERS = listOf(
-        "runite_arrow", "adamantite_arrow", "mithril_arrow",
-        "steel_arrow", "iron_arrow", "bronze_arrow",
-    )
+    private val ARROW_TIERS = ArrowStats.TIERS_BEST_FIRST
 
     /** Strength bonus each arrow tier contributes to the max-hit formula. */
     private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
@@ -1399,6 +1429,13 @@ class CombatViewModel @Inject constructor(
     // inventory — it's a best-case display estimate, not the real session.
     // ------------------------------------------------------------------
 
+    /** The XP multiplier a queued fight's estimate carries, as Repeat on Home computes it. */
+    private fun queueXpMult(player: Player, flags: PlayerFlags): Double = predictionXpMult(
+        flags.ironman, flags.onElderIsle,
+        (if (flags.xpBoostExpiresAt > System.currentTimeMillis()) 2.0 else 1.0) *
+            ChurchRepository.xpMultiplier(flags, blessingPrayerCapeMult(player, flags, gameData), gameData.blessings),
+    )
+
     private fun estimateBossPreviewXp(
         bossKey: String,
         weaponSlot: String,
@@ -1410,7 +1447,7 @@ class CombatViewModel @Inject constructor(
         potionKey: String?,
     ): Long {
         val equipMap = HeirloomStats.resolveAll(gameData.equipment, levels, flags.heirloomXp)
-        val boss   = gameData.bosses[bossKey] ?: return 0L
+        val boss   = gameData.combatBoss(bossKey) ?: return 0L
         val weapon = equipped[weaponSlot]?.let { equipMap[it] }
         val combatStyle = when (weapon?.combatStyle) {
             "ranged"   -> "ranged"

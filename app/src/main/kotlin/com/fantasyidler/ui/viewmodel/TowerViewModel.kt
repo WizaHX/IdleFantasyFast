@@ -139,10 +139,7 @@ class TowerViewModel @Inject constructor(
     companion object {
         /** Floors between death-recovery checkpoints — see the playerDied branch in collectSession(). */
         const val TOWER_CHECKPOINT_INTERVAL = 25
-        private val ARROW_TIERS = listOf(
-            "runite_arrow", "adamantite_arrow", "mithril_arrow",
-            "steel_arrow", "iron_arrow", "bronze_arrow",
-        )
+        private val ARROW_TIERS = ArrowStats.TIERS_BEST_FIRST
         private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 
 
@@ -287,12 +284,19 @@ class TowerViewModel @Inject constructor(
                     ?: activeSession?.activityKey?.removePrefix("tower_floor_")?.toIntOrNull()
                     ?: flags.towerCurrentFloor
                 val nextFloor = runningFloor + 1
+                val levels: Map<String, Int> = json.decodeFromString(player.skillLevels)
+                // Picks ride on the entry so a queued floor fights with them, not whatever is
+                // selected when it starts (issue #2296).
                 val enqueued = playerRepo.enqueueAction(
                     QueuedAction(
                         skillName           = "tower",
                         activityKey         = "tower_floor_$nextFloor",
                         skillDisplayName    = "Infinite Tower: Floor $nextFloor",
                         estimatedDurationMs = SkillSimulator.sessionDurationMs(agility, boostRepo.sessionFloorReductionMin(flags), townRepo.playerSessionDurationMultiplier(flags)),
+                        potionKey           = _extra.value.selectedPotionKey ?: flags.activePotionKey,
+                        weaponSlot          = _extra.value.selectedWeaponSlot ?: flags.activeWeaponSlot,
+                        arrowsKey           = _extra.value.selectedArrowKey ?: flags.equippedArrows,
+                        spellName           = resolveSpell(_extra.value.selectedSpell, flags, levels[Skills.MAGIC] ?: 1)?.name,
                     )
                 )
                 if (enqueued) queuedSessionStarter.startNextQueued()

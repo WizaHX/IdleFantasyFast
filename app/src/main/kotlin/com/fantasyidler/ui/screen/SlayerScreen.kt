@@ -1,5 +1,6 @@
 package com.fantasyidler.ui.screen
 
+import android.R as AndroidR
 import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,6 +30,7 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import com.fantasyidler.ui.components.HoldToConfirmButton
 import com.fantasyidler.ui.components.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -126,7 +128,25 @@ fun SlayerScreen(
         }
     }
 
-    if (showQuestsDialog) {
+    if (state.noFoodPendingKeys.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissNoFoodWarning,
+            title = { Text(stringResource(R.string.combat_no_food_title)) },
+            text  = { Text(stringResource(R.string.combat_no_food_body)) },
+            confirmButton = {
+                TextButton(onClick = viewModel::confirmQueueWithoutFood) {
+                    Text(stringResource(R.string.combat_start_anyway))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissNoFoodWarning) {
+                    Text(stringResource(AndroidR.string.cancel))
+                }
+            },
+        )
+    }
+
+        if (showQuestsDialog) {
         val sections = listOf(
             SheetQuestSource.GUILD    to R.string.guild_daily_button,
             SheetQuestSource.DAILY    to R.string.label_daily,
@@ -383,13 +403,15 @@ fun SlayerScreen(
                 ) {
                     Text(stringResource(R.string.slayer_get_task))
                 }
-                OutlinedButton(
-                    onClick  = viewModel::skipTask,
-                    enabled  = state.activeTask != null && state.slayerPoints >= 30,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(stringResource(R.string.slayer_skip_task))
-                }
+                // Skipping spends 30 points with no undo, and it sat next to Get Task.
+                HoldToConfirmButton(
+                    text      = stringResource(R.string.slayer_skip_task),
+                    holdHint  = stringResource(R.string.hold_to_skip),
+                    onConfirm = viewModel::skipTask,
+                    enabled   = state.activeTask != null && state.slayerPoints >= 30,
+                    outlined  = true,
+                    modifier  = Modifier.weight(1f),
+                )
             }
 
             HorizontalDivider()
@@ -609,6 +631,22 @@ private fun ForetellSection(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            // Above the slots so each new foretell doesn't push the button out from under the finger (#2307).
+            if (foretelledTasks.size < maxForetellSlots) {
+                Button(
+                    onClick  = onForetell,
+                    enabled  = hasActiveTask,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.slayer_foretell_btn, nextCostUnits))
+                }
+            } else {
+                Text(
+                    text  = stringResource(R.string.slayer_foretell_queue_full, maxForetellSlots),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (foretelledTasks.isEmpty()) {
                 Text(
                     text  = stringResource(R.string.slayer_foretell_queue_empty),
@@ -649,21 +687,6 @@ private fun ForetellSection(
                         }
                     }
                 }
-            }
-            if (foretelledTasks.size < maxForetellSlots) {
-                Button(
-                    onClick  = onForetell,
-                    enabled  = hasActiveTask,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(R.string.slayer_foretell_btn, nextCostUnits))
-                }
-            } else {
-                Text(
-                    text  = stringResource(R.string.slayer_foretell_queue_full, maxForetellSlots),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

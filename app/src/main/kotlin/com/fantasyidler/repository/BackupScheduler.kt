@@ -1,5 +1,6 @@
 package com.fantasyidler.repository
 
+import com.fantasyidler.data.model.Blueprints
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.ContentResolver
@@ -45,7 +46,7 @@ class BackupScheduler @Inject constructor(
     }
 
     /** Reschedule the next alarm occurrence after a backup firing (successful or not). */
-    fun reschedule(frequency: String) {
+    fun reschedule(frequency: String, earlyToleranceMs: Long = 0L) {
         if (frequency.isEmpty()) return
         val intent = Intent(context, BackupAlarmReceiver::class.java)
             .putExtra(EXTRA_FREQUENCY, frequency)
@@ -58,7 +59,7 @@ class BackupScheduler @Inject constructor(
         // Doze-delayed firing shifted it permanently, so the 5am backup quietly stopped
         // happening at 5am (playtester report after v1.14.3).
         val nextFire = if (frequency == "hourly") System.currentTimeMillis() + intervalMs(frequency)
-                       else nextFiveAm(frequency)
+                       else nextFiveAm(frequency, System.currentTimeMillis() + earlyToleranceMs)
         alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextFire, pi)
     }
 
@@ -85,7 +86,8 @@ class BackupScheduler @Inject constructor(
         // firing used to end the sequence until the next cold app launch re-registered it.
         val effectiveFreq = frequency.ifEmpty { flags.backupFrequency }
         try {
-            if (effectiveFreq.isNotEmpty()) reschedule(effectiveFreq)
+            val tolerance = if (frequency.isEmpty()) 0L else EARLY_ALARM_TOLERANCE_MS
+            if (effectiveFreq.isNotEmpty()) reschedule(effectiveFreq, tolerance)
         } catch (e: Exception) {
             Log.w(TAG, "Backup reschedule failed", e)
         }
@@ -101,7 +103,7 @@ class BackupScheduler @Inject constructor(
             val sessions = buildList {
                 sessionRepo.getActiveSession()?.let { add(it.toExport()) }
                 addAll(sessionRepo.getAllCompletedSessions().map { it.toExport() })
-                for (slot in listOf(1, 2, PetArenaRepository.PET_ARENA_SLOT, SiegeRepository.SIEGE_SLOT)) {
+                for (slot in listOf(1, 2, PetArenaRepository.PET_ARENA_SLOT, SiegeRepository.SIEGE_SLOT) + Blueprints.HOLD_SLOTS) {
                     sessionRepo.getActiveWorkerSession(slot)?.let { add(it.toExport()) }
                     addAll(sessionRepo.getAllCompletedWorkerSessions(slot).map { it.toExport() })
                 }
@@ -221,12 +223,13 @@ class BackupScheduler @Inject constructor(
      * Returns the next 5am for daily/weekly (tomorrow if 5am today has already passed),
      * or for weekly, the next Sunday 5am.
      */
-    private fun nextFiveAm(frequency: String): Long = Calendar.getInstance().apply {
+    private fun nextFiveAm(frequency: String, after: Long = System.currentTimeMillis()): Long = Calendar.getInstance().apply {
+        timeInMillis = after
         set(Calendar.HOUR_OF_DAY, 5)
         set(Calendar.MINUTE, 0)
         set(Calendar.SECOND, 0)
         set(Calendar.MILLISECOND, 0)
-        if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+        if (timeInMillis <= after) add(Calendar.DAY_OF_YEAR, 1)
         // For weekly, advance to the next Sunday
         if (frequency == "weekly") {
             while (get(Calendar.DAY_OF_WEEK) != Calendar.SUNDAY) add(Calendar.DAY_OF_YEAR, 1)
@@ -239,6 +242,7 @@ class BackupScheduler @Inject constructor(
         private const val EXPORT_BASE = "fantasyidler_save"
         private const val TEMP_SUFFIX = ".tmp"
         private const val REQUEST_CODE = 9001
+        private const val EARLY_ALARM_TOLERANCE_MS = 60_000L
         const val EXTRA_FREQUENCY = "backup_frequency"
 
         /** Letters and digits only, so every storage provider accepts the display name. */

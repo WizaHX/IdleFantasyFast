@@ -192,7 +192,7 @@ class SessionRepository @Inject constructor(
      */
     fun bossFightEndMs(session: SkillSession): Long = try {
         val frames: List<SessionFrame> = json.decodeFromString(session.frames)
-        val durMin     = (gameData.bosses[session.activityKey]?.durationMinutes ?: 60).coerceAtLeast(1)
+        val durMin     = (gameData.combatBoss(session.activityKey)?.durationMinutes ?: 60).coerceAtLeast(1)
         val perFrameMs = ((session.endsAt - session.startedAt) / durMin).coerceAtLeast(1L)
         val offset     = CombatSimulator.bossEndAlarmOffsetMs(frames, durMin, perFrameMs)
         if (offset != null) minOf(session.endsAt, session.startedAt + offset) else session.endsAt
@@ -430,6 +430,12 @@ class SessionRepository @Inject constructor(
     }
 
     suspend fun getSession(sessionId: String): SkillSession? = sessionDao.getSession(sessionId)
+
+    /** Moves a finished session to [slot] (a Blueprint hold slot, or back to its owner's slot). */
+    suspend fun moveCompletedSession(sessionId: String, slot: Int) {
+        cancelAlarm(sessionId)
+        sessionDao.moveCompleted(sessionId, slot)
+    }
 
     suspend fun abandonSession(sessionId: String) {
         cancelAlarm(sessionId)

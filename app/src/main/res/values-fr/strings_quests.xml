@@ -243,7 +243,7 @@
     <string name="quest_iron_stomach_2_name">Estomac en Fer II</string>
     <string name="quest_iron_stomach_2_objective">Terminer la Crypte des Morts-vivants sans utiliser de nourriture</string>
     <string name="quest_iron_stomach_3_name">Estomac en Fer III</string>
-    <string name="quest_iron_stomach_3_objective">Terminer la Forteresse des Orques sans utiliser de nourriture</string>
+    <string name="quest_iron_stomach_3_objective">Terminer la Forteresse des Orcs sans utiliser de nourriture</string>
     <string name="quest_iron_stomach_4_name">Estomac en Fer IV</string>
     <string name="quest_iron_stomach_4_objective">Terminer la Grotte du dragon sans utiliser de nourriture</string>
 
@@ -412,7 +412,7 @@
 
     <!-- Combat style challenges extended -->
     <string name="quest_melee_warrior_4_name">Guerrier au Corps à Corps IV</string>
-    <string name="quest_melee_warrior_4_objective">Terminer la Forteresse des Orques en utilisant uniquement le corps à corps</string>
+    <string name="quest_melee_warrior_4_objective">Terminer la Forteresse des Orcs en utilisant uniquement le corps à corps</string>
     <string name="quest_melee_warrior_5_name">Guerrier au Corps à Corps V</string>
     <string name="quest_melee_warrior_5_objective">Terminer la Galerie du Dragon en utilisant uniquement le mêlée</string>
     <string name="quest_ranger_elite_4_name">Chasseur d\'Élite IV</string>
@@ -574,20 +574,20 @@
     <string name="skilling_dungeon_shadow_vault_note_3">Un étui à parchemin se distingue des autres. Il porte le sceau du trésor royal. Il est vide.</string>
     <string name="skilling_dungeon_shadow_vault_note_4">Un journal intime : « La Guilde des Ombres n\'est pas qu\'une simple guilde. C\'est un gouvernement. Ils ont toujours observé. »</string>
     <string name="skilling_dungeon_shadow_vault_note_5">La plus profonde chambre forte n\'est pas verrouillée. Elle est gardée. Ce qui s\'y trouve est le plus grand secret de la Guilde — ainsi que ses protecteurs les plus dangereux.</string>
-    <string name="quest_enchanting_1_name">Enchanting I</string> <!-- untranslated -->
-    <string name="quest_enchanting_1_objective">Scribe 25 Minor Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_enchanting_2_name">Enchanting II</string> <!-- untranslated -->
-    <string name="quest_enchanting_2_objective">Scribe 50 Lesser Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_enchanting_3_name">Enchanting III</string> <!-- untranslated -->
-    <string name="quest_enchanting_3_objective">Scribe 75 Greater Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_enchanting_4_name">Enchanting IV</string> <!-- untranslated -->
-    <string name="quest_enchanting_4_objective">Scribe 100 Grand Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_enchanting_5_name">Enchanting V</string> <!-- untranslated -->
-    <string name="quest_enchanting_5_objective">Scribe 150 Mythic Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_enchanting_6_name">Enchanting VI</string> <!-- untranslated -->
-    <string name="quest_enchanting_6_objective">Scribe 50 Legendary Enchantment Scrolls</string> <!-- untranslated -->
-    <string name="quest_daily_scribe_minor_name">Scroll Practice</string> <!-- untranslated -->
-    <string name="quest_daily_scribe_minor_objective">Scribe 40 Minor Enchantment Scrolls.</string> <!-- untranslated -->
-    <string name="quest_daily_scribe_grand_name">Grand Commission</string> <!-- untranslated -->
-    <string name="quest_daily_scribe_grand_objective">Scribe 30 Grand Enchantment Scrolls.</string> <!-- untranslated -->
+    <string name="quest_enchanting_1_name">Enchantement I</string>
+    <string name="quest_enchanting_1_objective">Calligraphier 8 Parchemins d\'enchantement mineur</string>
+    <string name="quest_enchanting_2_name">Enchantement II</string>
+    <string name="quest_enchanting_2_objective">Calligraphier 17 Parchemins d\'enchantement inférieur</string>
+    <string name="quest_enchanting_3_name">Enchantement III</string>
+    <string name="quest_enchanting_3_objective">Calligraphier 25 Parchemins d\'enchantement supérieur</string>
+    <string name="quest_enchanting_4_name">Enchantement IV</string>
+    <string name="quest_enchanting_4_objective">Calligraphier 33 Parchemins d\'enchantement majeur</string>
+    <string name="quest_enchanting_5_name">Enchantement V</string>
+    <string name="quest_enchanting_5_objective">Calligraphier 50 Parchemins d\'enchantement mythique</string>
+    <string name="quest_enchanting_6_name">Enchantement VI</string>
+    <string name="quest_enchanting_6_objective">Calligraphier 17 Parchemins d\'enchantement légendaire</string>
+    <string name="quest_daily_scribe_minor_name">Pratique des parchemins</string>
+    <string name="quest_daily_scribe_minor_objective">Calligraphiez 13 Parchemins d\'enchantement mineur.</string>
+    <string name="quest_daily_scribe_grand_name">Commission majeure</string>
+    <string name="quest_daily_scribe_grand_objective">Calligraphiez 10 Parchemins d\'enchantement majeur.</string>
 </resources>

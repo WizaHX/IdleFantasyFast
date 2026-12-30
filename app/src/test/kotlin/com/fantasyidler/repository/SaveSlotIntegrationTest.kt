@@ -12,6 +12,7 @@ import com.fantasyidler.data.model.QuestProgress
 import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.data.model.SkillSession
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -69,9 +70,9 @@ class SaveSlotIntegrationTest {
         val townRepo = TownRepository(gameData, playerRepo, questRepo, boostRepo)
         val mercRepo = MercenaryRepository(playerRepo, gameData)
         val queuedSessionStarter = QueuedSessionStarter(
-            boostRepo, context, playerRepo, sessionRepo, townRepo, gameData, mercRepo, json,
+            boostRepo, context, playerRepo, sessionRepo, townRepo, gameData, mercRepo, BlueprintRepository(playerRepo, sessionRepo, gameData, boostRepo, townRepo, json), json,
         )
-        val workerStarter = WorkerQueuedSessionStarter(boostRepo, playerRepo, sessionRepo, gameData, json)
+        val workerStarter = WorkerQueuedSessionStarter(boostRepo, playerRepo, sessionRepo, gameData, BlueprintRepository(playerRepo, sessionRepo, gameData, boostRepo, townRepo, json), json)
         val seasonalEventRepo = SeasonalEventRepository(playerRepo, gameData, dailyQuestRepo, context)
         val farmingRepo = FarmingRepository(
             context, db, db.farmingPatchDao(), playerRepo, gameData,
@@ -239,7 +240,9 @@ class SaveSlotIntegrationTest {
         writeSlotFile(2, tampered)
         seedCharacterA(System.currentTimeMillis())
 
-        val first = async { withTimeout(5000) { saveSlotRepo.switchEvents.first() } }
+        // Subscribe before switching: switchEvents keeps no replay, and a plain async only
+        // queues the collector, so a fast switch could emit before anyone listened.
+        val first = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(5000) { saveSlotRepo.switchEvents.first() } }
         val demoted = saveSlotRepo.switchTo(2)
 
         assertTrue(demoted)

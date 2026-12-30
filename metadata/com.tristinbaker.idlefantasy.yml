@@ -1231,9 +1231,79 @@ Builds:
     gradle:
       - yes
 
+  - versionName: '2.3.3'
+    versionCode: 233000
+    commit: 5c364249f48b944f38e855008c5bc78407ca4c4b
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.3.4'
+    versionCode: 234000
+    commit: 4c1f73521233432ede4ec71ea6aa60298f1d2960
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.3.5'
+    versionCode: 235000
+    commit: e12ae4302c28d5feef798fb1937e1ef6108aced6
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.3.6'
+    versionCode: 236000
+    commit: d86cad64c3c23196b4f6a977cb23770496d5d620
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.3.7'
+    versionCode: 237000
+    commit: 1931cc7a10288722d1bfc419eb769a279c2053d0
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.3.8'
+    versionCode: 238000
+    commit: 2a74b4541c6e525deb2d512f3746e63c2eb94cd0
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.4.0'
+    versionCode: 240000
+    commit: c16e2efa21218da9aeeca83b4b887794e1f94d27
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.4.1'
+    versionCode: 241000
+    commit: 72918af7d1b144c8cbebca07990d58ed0078e6b7
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.4.2'
+    versionCode: 242000
+    commit: 40b63ba675c964f09a745853bc8dc419fbc59ae6
+    subdir: app
+    gradle:
+      - yes
+
+  - versionName: '2.4.3'
+    versionCode: 243000
+    commit: c67bdab093118693a6f656cb38902008e5cbc9e8
+    subdir: app
+    gradle:
+      - yes
+
 AllowedAPKSigningKeys: 99a980a934cb0149bfbdd5f4358471ffe69302e0467bae4d8574d4feeda34010
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
-CurrentVersion: 2.3.2
-CurrentVersionCode: 232000
+CurrentVersion: 2.4.3
+CurrentVersionCode: 243000

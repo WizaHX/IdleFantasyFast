@@ -36,6 +36,7 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import com.fantasyidler.ui.viewmodel.PetArenaHomeUi
 import com.fantasyidler.ui.viewmodel.SiegeHomeUi
+import com.fantasyidler.data.model.Blueprints
 import com.fantasyidler.data.model.RecentSession
 import com.fantasyidler.util.toTitleCase
 import androidx.compose.material3.Icon
@@ -102,6 +103,7 @@ import com.fantasyidler.ui.viewmodel.combatLevelFrom
 import com.fantasyidler.ui.viewmodel.totalLevelFrom
 import com.fantasyidler.util.GameStrings
 import com.fantasyidler.util.formatCoins
+import com.fantasyidler.util.formatMultiplier
 import com.fantasyidler.util.formatXp
 import com.fantasyidler.simulator.XpTable
 import com.fantasyidler.util.formatDurationMs
@@ -125,7 +127,7 @@ internal fun xpBreakdownText(total: Long, bonus: Long, boostFactor: Long): Strin
     val blessMult = total.toDouble() / afterBoost
     val factors = buildList {
         if (boostFactor > 1L) add("$boostFactor")
-        if (bonus > 0L) add("%.2f".format(blessMult).trimEnd('0').trimEnd('.'))
+        if (bonus > 0L) add(blessMult.formatMultiplier())
     }
     if (factors.isEmpty()) return null
     return "(${base.formatXp()} × ${factors.joinToString(" × ")})"
@@ -500,6 +502,7 @@ internal fun QueueCard(
                         "combat"      -> labelDungeon    to GameStrings.dungeonName(context, action.activityKey)
                         "boss"        -> labelBoss       to GameStrings.bossName(context, action.activityKey)
                         "farming"     -> action.skillDisplayName to null
+                        Blueprints.QUEUE_SKILL -> stringResource(R.string.blueprints_title) to action.skillDisplayName
                         "tower"       -> stringResource(R.string.tower_title) to stringResource(R.string.tower_floor_label, towerFloorLabels.getOrNull(index) ?: 0)
                         "mercantile"  -> GameStrings.skillName(context, action.skillName) to GameStrings.tradeRouteName(context, action.activityKey)
                         "agility"     -> GameStrings.skillName(context, action.skillName) to GameStrings.agilityCourse(context, action.activityKey)

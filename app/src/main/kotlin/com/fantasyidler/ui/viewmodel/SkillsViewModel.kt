@@ -39,6 +39,7 @@ import com.fantasyidler.simulator.PrestigeBoosts
 import com.fantasyidler.simulator.SkillSimulator
 import com.fantasyidler.simulator.ThievingSimulator
 import com.fantasyidler.simulator.XpTable
+import com.fantasyidler.simulator.RuneYield
 import com.fantasyidler.util.toolEfficiency
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +120,7 @@ data class SkillsUiState(
     val activeQuests: Map<String, List<QuestIndicator>> = emptyMap(),
     /** Timed (daily/weekly/guild daily) quest indicators per skill, for the overview rows. */
     val timedQuestsBySkill: Map<String, List<QuestIndicator>> = emptyMap(),
+    val queuedActivities: QueuedActivities = QueuedActivities(),
     val showSessionEndTime: Boolean = true,
     val showQuestDots: Boolean = true,
     /** Guild dailies plus daily/weekly quests for each sheet skill, keyed by skill (guild keys match skill keys). */
@@ -192,6 +194,7 @@ class SkillsViewModel @Inject constructor(
     private val guildRepo: GuildRepository,
     private val farmingRepo: FarmingRepository,
     private val queuedSessionStarter: QueuedSessionStarter,
+    private val blueprintRepo: com.fantasyidler.repository.BlueprintRepository,
     private val dailyQuestRepo: DailyQuestRepository,
     private val weeklyQuestRepo: WeeklyQuestRepository,
     private val seasonalEventRepo: SeasonalEventRepository,
@@ -292,6 +295,7 @@ class SkillsViewModel @Inject constructor(
                     .filterValues { it > 0 },
                 thievingSuccessBonus  = if (flags.onElderIsle) 0.0 else boostRepo.thievingSuccessBonus(flags),
                 activeQuests          = activeQuests,
+                queuedActivities      = QueuedActivities.from(flags, session),
                 timedQuestsBySkill    = if (flags.onElderIsle) emptyMap() else activeQuests.entries
                     .groupBy({ it.key.substringBefore(':') }, { it.value })
                     .mapValues { (_, lists) ->
@@ -672,38 +676,32 @@ class SkillsViewModel @Inject constructor(
                 val agilityLevel = levels[Skills.AGILITY] ?: 1
                 val rcActFlags = try { json.decodeFromString<PlayerFlags>(player.flags) } catch (_: Exception) { PlayerFlags() }
 
-                // Compute totals without building one frame per essence — stays within
-                // Android's 2 MB CursorWindow per-row limit for large qty values.
+                // One frame per minute bucket rather than per essence keeps the row under
+                // Android's 2 MB CursorWindow limit, and splitting the run keeps each frame's
+                // Int xpGain from overflowing on tens of millions of essence (issue #2268).
                 val ashBonus = catalystKey?.let { ashRuneBonusForKey(it) } ?: 0
                 val startXp = xpMap[Skills.RUNECRAFTING] ?: 0L
-                var currentXp   = startXp
-                var totalRunes  = 0
-                var totalXpGain = 0
-                for (i in 1..qty) {
-                    val level = XpTable.levelForXp(currentXp)
-                    val multiplier = when {
-                        level >= 75 -> 3
-                        level >= 50 -> 2
-                        else        -> 1
-                    } + ashBonus
-                    val xpGain = (runeData.xpPerRune * multiplier).toInt()
-                    totalRunes  += multiplier
-                    totalXpGain += xpGain
-                    currentXp   += xpGain
-                }
-                val frames = listOf(
+                val frameCount = minOf(qty, 60)
+                var currentXp = startXp
+                val frames = (0 until frameCount).map { bucket ->
+                    val itemsInBucket = ((bucket.toLong() + 1) * qty / frameCount - bucket.toLong() * qty / frameCount).toInt()
+                    val levelBefore = XpTable.levelForXp(currentXp)
+                    val bucketYield = RuneYield.yieldFor(itemsInBucket, currentXp, runeData.xpPerRune, ashBonus)
+                    val xpBefore = currentXp
+                    currentXp += bucketYield.xp
+                    val levelAfter = XpTable.levelForXp(currentXp)
                     SessionFrame(
-                        minute      = 1,
-                        xpGain      = totalXpGain,
-                        xpBefore    = startXp,
+                        minute      = bucket + 1,
+                        xpGain      = bucketYield.xp.toInt(),
+                        xpBefore    = xpBefore,
                         xpAfter     = currentXp,
-                        levelBefore = XpTable.levelForXp(startXp),
-                        levelAfter  = XpTable.levelForXp(currentXp),
-                        items       = mapOf(runeKey to totalRunes),
-                        leveledUp   = XpTable.levelForXp(currentXp) > XpTable.levelForXp(startXp),
-                        kills       = qty,
+                        levelBefore = levelBefore,
+                        levelAfter  = levelAfter,
+                        items       = mapOf(runeKey to bucketYield.runes.toInt()),
+                        leveledUp   = levelAfter > levelBefore,
+                        kills       = itemsInBucket,
                     )
-                )
+                }
 
                 val perEssenceMs = SkillSimulator.sessionDurationMs(agilityLevel, boostRepo.sessionFloorReductionMin(rcActFlags), townRepo.playerSessionDurationMultiplier(rcActFlags)) / 60
                 val framesJson   = json.encodeToString(
@@ -1091,6 +1089,11 @@ class SkillsViewModel @Inject constructor(
     fun abandonSession() {
         viewModelScope.launch {
             val session = sessionRepo.getActiveSession() ?: return@launch
+            blueprintRepo.runWithStep(session.sessionId)?.let { run ->
+                blueprintRepo.cancel(run.id)
+                queuedSessionStarter.startNextQueued()
+                return@launch
+            }
             val frames: List<SessionFrame> = json.decodeFromString(session.frames)
             if (session.skillName == Skills.MERCANTILE) {
                 val coinCost = gameData.tradeRoutes.firstOrNull { it.id == session.activityKey }?.coinCost?.toLong() ?: 0L
@@ -1116,7 +1119,7 @@ class SkillsViewModel @Inject constructor(
     fun snackbarConsumed() = _uiState.update { it.copy(snackbarMessage = null) }
     fun petDialogConsumed() = _uiState.update { it.copy(petFoundName = null) }
 
-    fun bossDurationMinutes(activityKey: String): Int? = gameData.bosses[activityKey]?.durationMinutes
+    fun bossDurationMinutes(activityKey: String): Int? = gameData.combatBoss(activityKey)?.durationMinutes
 
     fun prestigeSkill(skillName: String) {
         viewModelScope.launch {

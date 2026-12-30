@@ -42,7 +42,7 @@ internal fun ThievingSheet(
     onSelect: (String) -> Unit,
 ) {
     val scrollState = rememberScrollState()
-    Column(Modifier.padding(bottom = 24.dp)) {
+    Column {
         SkillSheetHeader(
             description = stringResource(R.string.skill_thieving_desc),
             chips       = listOfNotNull(if (sessionDurationMs > 0) stringResource(R.string.skills_session_duration, sessionDurationMs / 60_000) else null),
@@ -65,6 +65,7 @@ internal fun ThievingSheet(
                         hasActiveSession = hasActiveSession,
                         isQueueFull      = isQueueFull,
                         questIndicators  = activeQuests["${Skills.THIEVING}:${npc.key}"] ?: emptyList(),
+                        queuedCount      = LocalQueuedActivities.current.count(Skills.THIEVING, npc.key),
                         position         = rowPosition(index, rows.size),
                         onClick          = { onSelect(npc.key) },
                     )

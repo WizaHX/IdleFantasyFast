@@ -1,5 +1,8 @@
 package com.fantasyidler.repository
 
+import com.fantasyidler.data.model.SkillSession
+import com.fantasyidler.data.model.StyleLoadout
+import com.fantasyidler.data.model.Blueprints
 import com.fantasyidler.simulator.CraftPetRolls
 import com.fantasyidler.simulator.ArrowStats
 import com.fantasyidler.simulator.PetBattle
@@ -11,11 +14,13 @@ import com.fantasyidler.data.json.CookingRecipe
 import com.fantasyidler.data.json.DungeonData
 import com.fantasyidler.data.json.EnemyData
 import com.fantasyidler.data.json.SpellData
+import com.fantasyidler.data.model.HardMode
 import com.fantasyidler.data.model.EquipSlot
 import com.fantasyidler.data.model.OwnedPet
 import com.fantasyidler.data.model.PlayerFlags
 import com.fantasyidler.data.model.QueuedAction
 import com.fantasyidler.data.model.SessionFrame
+import com.fantasyidler.data.model.Enchanting
 import com.fantasyidler.data.model.Skills
 import com.fantasyidler.simulator.HeirloomStats
 import com.fantasyidler.simulator.CarnivalSimulator
@@ -26,6 +31,7 @@ import com.fantasyidler.simulator.SkillSimulator
 import com.fantasyidler.simulator.ThievingSimulator
 import com.fantasyidler.simulator.TowerScaling
 import com.fantasyidler.simulator.XpTable
+import com.fantasyidler.simulator.RuneYield
 import com.fantasyidler.ui.screen.UNLOCK_TOLERANCE
 import com.fantasyidler.ui.viewmodel.combatLevelFrom
 import com.fantasyidler.util.toolEfficiency
@@ -174,11 +180,12 @@ internal fun queuedQueueEntryDurationMs(
     isleSessionMs: Long,
     mainlandCraftEff: Float = 1.0f,
 ): Long = when {
+    action.skillName == Blueprints.QUEUE_SKILL -> action.estimatedDurationMs
     action.skillName == "boss" -> action.estimatedDurationMs * action.repeatCount
     action.qty > 0 -> {
         val base = if (action.isElderSession) isleSessionMs else mainlandSessionMs
         val eff = if (action.isElderSession) 1.0f else mainlandCraftEff
-        action.qty.toLong() * (base / 60 / eff).toLong()
+        action.qty.toLong() * (base / 60 / eff).toLong() * Enchanting.minutesPerCraft(action.skillName)
     }
     else -> (if (action.isElderSession) isleSessionMs else mainlandSessionMs) * action.repeatCount
 }
@@ -197,9 +204,24 @@ class QueuedSessionStarter @Inject constructor(
     private val townRepo: TownRepository,
     private val gameData: GameDataRepository,
     private val mercRepo: MercenaryRepository,
+    private val blueprintRepo: BlueprintRepository,
     private val json: Json,
 ) {
     private val mutex = Mutex()
+
+    private val blueprintSteps = object : BlueprintStepStarter {
+        override val holdSlot = Blueprints.PLAYER_HOLD_SLOT
+        override val releaseSlot = 0
+        override fun craftCap(skill: String) = Int.MAX_VALUE
+        override val followsPlayerLocation = true
+        override fun creditMultiplier(session: SkillSession) = 1.0f
+        override fun craftDurationMs(skill: String, crafts: Int) = 0L
+        override suspend fun start(action: QueuedAction, startedAt: Long): SkillSession? {
+            val before = sessionRepo.getActiveSession()?.sessionId
+            startQueuedAction(action, backdateMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L))
+            return sessionRepo.getActiveSession()?.takeIf { it.sessionId != before }
+        }
+    }
 
     /**
      * Pops the first item from the queue and starts it as a new session.
@@ -215,6 +237,10 @@ class QueuedSessionStarter @Inject constructor(
             mutex.withLock {
                 val current = sessionRepo.getActiveSession()
                 if (current != null && !current.completed) return@withLock false
+                // An active blueprint run owns the queue until it finishes or is cancelled.
+                if (blueprintRepo.advanceUnlocked(Blueprints.PLAYER_RUN, current, blueprintSteps) == BlueprintAdvance.BLOCKED) {
+                    return@withLock sessionRepo.getActiveSession()?.completed == false
+                }
                 // A boss queued with a fight-count > 1 (CombatViewModel.startBossSession) isn't
                 // re-enqueued as N separate queue entries -- the progress lives in PlayerFlags
                 // (activeBossRepeatIndex/Total/Snapshot) instead, so it survives here even while
@@ -322,8 +348,9 @@ class QueuedSessionStarter @Inject constructor(
             Skills.AGILITY, "expedition", "combat" -> base
             Skills.SMITHING, Skills.COOKING, Skills.FLETCHING,
             Skills.CRAFTING, Skills.HERBLORE, Skills.FIREMAKING,
-            Skills.RUNECRAFTING, Skills.PRAYER, Skills.CONSTRUCTION, Skills.ENCHANTING -> action.qty.toLong() * perItem
-            "boss" -> gameData.bosses[action.activityKey]
+            Skills.RUNECRAFTING, Skills.PRAYER, Skills.CONSTRUCTION -> action.qty.toLong() * perItem
+            Skills.ENCHANTING -> action.qty.toLong() * perItem * Enchanting.SCRIBE_MINUTES_PER_SCROLL
+            "boss" -> gameData.combatBoss(action.activityKey)
                           ?.durationMinutes?.let { it * (base / 60L) } ?: base
             Skills.MERCANTILE -> action.estimatedDurationMs.takeIf { it > 0 } ?: base
             else -> base
@@ -369,6 +396,8 @@ class QueuedSessionStarter @Inject constructor(
         playerRepo.syncEnchantOverlay()
         return playerRepo.playerMutex.withLock {
             mutex.withLock {
+                // Blueprint steps are fast-forwarded by the run itself from its own clock.
+                if (blueprintRepo.state().activeRun(Blueprints.PLAYER_RUN) != null) return@withLock 0L
                 val player = playerRepo.getOrCreatePlayer()
                 val levels: Map<String, Int> = json.decodeFromString(player.skillLevels)
                 val flags: PlayerFlags       = json.decodeFromString(player.flags)
@@ -440,6 +469,7 @@ class QueuedSessionStarter @Inject constructor(
                 while (maxAttempts-- >= 0) {
                     val next = remaining.firstOrNull() ?: break
                     remaining = remaining.drop(1)
+                    if (next.skillName == Blueprints.QUEUE_SKILL) return@withLock 0L
                     val duration = estimateDuration(next, sessionMsForAction(next))
                     if (duration > remainingMs) return@withLock 0L
                     try {
@@ -505,6 +535,20 @@ class QueuedSessionStarter @Inject constructor(
     }
 
     private suspend fun startQueuedAction(action: QueuedAction, offline: Boolean = false, backdateMs: Long = 0L) {
+        if (action.skillName == Blueprints.QUEUE_SKILL) {
+            val started = blueprintRepo.beginRunUnlocked(
+                owner     = Blueprints.PLAYER_RUN,
+                blueprintId = action.activityKey,
+                target    = action.qty,
+                useStock  = action.blueprintUseStock,
+                isElder   = action.isElderSession,
+                startAt   = System.currentTimeMillis() - backdateMs,
+                ctx       = blueprintSteps,
+            )
+            // A blueprint deleted (or a run already active) while this sat in the queue.
+            if (!started && action.coinRefund > 0) playerRepo.addCoinsUnlocked(action.coinRefund)
+            return
+        }
         val player    = playerRepo.getOrCreatePlayer()
         val levels:   Map<String, Int>     = json.decodeFromString(player.skillLevels)
         val xpMap:    Map<String, Long>    = json.decodeFromString(player.skillXp)
@@ -720,20 +764,10 @@ class QueuedSessionStarter @Inject constructor(
                     for (bucket in 0 until frameCount) {
                         val itemsInBucket = ((bucket.toLong() + 1) * qty / frameCount - bucket.toLong() * qty / frameCount).toInt()
                         val levelBefore = XpTable.levelForXp(xp)
-                        var bucketGain = 0
-                        var bucketRunes = 0
-                        repeat(itemsInBucket) {
-                            val level = XpTable.levelForXp(xp)
-                            val multiplier = when {
-                                level >= 75 -> 3
-                                level >= 50 -> 2
-                                else         -> 1
-                            } + ashBonus
-                            val gain = (runeData.xpPerRune * multiplier).toInt()
-                            xp += gain
-                            bucketGain += gain
-                            bucketRunes += multiplier
-                        }
+                        val bucketYield = RuneYield.yieldFor(itemsInBucket, xp, runeData.xpPerRune, ashBonus)
+                        val bucketGain = bucketYield.xp.toInt()
+                        val bucketRunes = bucketYield.runes.toInt()
+                        xp += bucketYield.xp
                         val levelAfter = XpTable.levelForXp(xp)
                         list.add(SessionFrame(
                             minute      = bucket + 1,
@@ -860,8 +894,9 @@ class QueuedSessionStarter @Inject constructor(
                 val qty = action.qty.takeIf { it > 0 } ?: return
                 val frames = buildCraftFrames(xpMap[Skills.ENCHANTING] ?: 0L, qty, r.xpPerItem, r.outputQuantity, action.activityKey,
                     petBoostPct = boostRepo.boostedPetPct(Skills.ENCHANTING, flags, gatheringPetBoost(player.pets, Skills.ENCHANTING, flags.ironman)),
-                    petDropKey = petDropKey(Skills.ENCHANTING), petDropChance = petDropChance(Skills.ENCHANTING))
-                val perItemMs = effectiveSessionMs / 60
+                    petDropKey = petDropKey(Skills.ENCHANTING), petDropChance = petDropChance(Skills.ENCHANTING),
+                    minutesPerItem = Enchanting.SCRIBE_MINUTES_PER_SCROLL)
+                val perItemMs = effectiveSessionMs / 60 * Enchanting.SCRIBE_MINUTES_PER_SCROLL
                 sessionRepo.startSession(Skills.ENCHANTING, action.activityKey, encodeFrames(frames), qty * perItemMs, action.skillDisplayName, insertAsCompleted = offline, backdateMs = backdateMs, levelAtStart = levelAtStart, playerMutexHeld = true, consumedMaterials = encodeConsumedMaterials(action))
             }
             Skills.HERBLORE -> {
@@ -903,11 +938,19 @@ class QueuedSessionStarter @Inject constructor(
             }
             "boss" -> {
                 val bossKey = action.activityKey
-                val boss    = gameData.bosses[bossKey] ?: return
+                val boss    = gameData.combatBoss(bossKey) ?: return
+                // Awakened fights spend an Effigy per start (repeat chains included); out of
+                // them, the chain stops here.
+                if (!playerRepo.consumeEffigyUnlocked(bossKey)) {
+                    playerRepo.clearActiveBossRepeatUnlocked()
+                    return
+                }
                 // Gear reads live at start so armor changes made while queued apply (issue
                 // #1430); only the entry's explicit combat picks (weapon slot, spell,
                 // arrows, potion) are honored from queue time.
-                val bossEquipped: Map<String, String?> = equipped
+                val bossEquipped: Map<String, String?> = StyleLoadout.forQueuedEntry(
+                    action.weaponSlot, flags.activeWeaponSlot, equipped, flags.armorLoadouts, inventory, levels, gameData.equipment,
+                )
                 val bossArrowKey  = action.arrowsKey ?: flags.equippedArrows
                 val bossSpellName = action.spellName ?: flags.activeSpell
                 val bossPotionBonuses = if (action.potionKey != null && (inventory[action.potionKey] ?: 0) > 0) {
@@ -1024,9 +1067,12 @@ class QueuedSessionStarter @Inject constructor(
             }
             "combat" -> {
                 val dungeonKey = action.activityKey
-                val dungeon    = gameData.dungeons[dungeonKey] ?: return
+                val dungeon    = gameData.combatDungeon(dungeonKey)
+                    ?.let { HardMode.forStart(it, playerRepo.gameDay(flags.dailyResetHour)) } ?: return
                 // Live gear at start, same as the boss branch (issue #1430).
-                val combatEquipped: Map<String, String?> = equipped
+                val combatEquipped: Map<String, String?> = StyleLoadout.forQueuedEntry(
+                    action.weaponSlot, flags.activeWeaponSlot, equipped, flags.armorLoadouts, inventory, levels, gameData.equipment,
+                )
                 val combatArrowKey  = action.arrowsKey ?: flags.equippedArrows
                 val combatSpellName = action.spellName ?: flags.activeSpell
                 val combatPotBonuses = if (action.potionKey != null && (inventory[action.potionKey] ?: 0) > 0) {
@@ -1068,7 +1114,7 @@ class QueuedSessionStarter @Inject constructor(
                                 val combatLevels = combatLevelsFor(isElder, levels, flags.elderSkillLevels)
                                 val result = CombatSimulator.simulateDungeon(
                     dungeon             = dungeon,
-                    enemies             = gameData.enemies,
+                    enemies             = gameData.combatEnemies,
                     playerAttack        = (combatLevels[Skills.ATTACK]   ?: 1) + boostRepo.combatStatBonus(Skills.ATTACK, flags, combatLevels[Skills.ATTACK] ?: 1) + (combatPotBonuses["attack"]   ?: 0),
                     playerStrength      = (combatLevels[Skills.STRENGTH] ?: 1) + boostRepo.combatStatBonus(Skills.STRENGTH, flags, combatLevels[Skills.STRENGTH] ?: 1) + (combatPotBonuses["strength"] ?: 0),
                     playerDefence       = (combatLevels[Skills.DEFENSE]  ?: 1) + totalDefBonus + boostRepo.combatStatBonus(Skills.DEFENSE, flags, combatLevels[Skills.DEFENSE] ?: 1) + (combatPotBonuses["defense"] ?: 0),
@@ -1118,10 +1164,19 @@ class QueuedSessionStarter @Inject constructor(
                 // collection) so consecutive wins keep incrementing correctly.
                 val floor = (pendingFloor ?: flags.towerCurrentFloor) + 1
                 val dungeon = buildTowerFloorDungeon(floor)
-                val activeWeaponSlot = flags.activeWeaponSlot
+                // Floors queued before #2296 carry no picks and keep the live style.
+                val activeWeaponSlot = action.weaponSlot
+                    ?: flags.activeWeaponSlot
                     ?: EquipSlot.WEAPON_SLOTS.firstOrNull { equipped[it] != null }
                     ?: EquipSlot.WEAPON
-                val weaponKey   = equipped[activeWeaponSlot]
+                val towerEquipped = StyleLoadout.forQueuedEntry(
+                    activeWeaponSlot, flags.activeWeaponSlot, equipped, flags.armorLoadouts, inventory, levels, gameData.equipment,
+                )
+                val towerPotBonuses = if (action.potionKey != null && (inventory[action.potionKey] ?: 0) > 0) {
+                    playerRepo.consumeItemsUnlocked(mapOf(action.potionKey to 1))
+                    boostRepo.boostedPotionEffects(flags, gameData.potionEffects[action.potionKey] ?: emptyMap())
+                } else emptyMap()
+                val weaponKey   = towerEquipped[activeWeaponSlot]
                 val weapon      = weaponKey?.let { equipMap[it] }
                 val combatStyle = when (weapon?.combatStyle) {
                     "ranged"   -> "ranged"
@@ -1129,21 +1184,21 @@ class QueuedSessionStarter @Inject constructor(
                     "strength" -> "strength"
                     else       -> "attack"
                 }
-                val totalAtkBonus = (EquipSlot.ARMOR_SLOTS.mapNotNull { equipMap[equipped[it]] } + listOfNotNull(weapon)).sumOf { eq ->
+                val totalAtkBonus = (EquipSlot.ARMOR_SLOTS.mapNotNull { equipMap[towerEquipped[it]] } + listOfNotNull(weapon)).sumOf { eq ->
                     eq.attackBonus + when (combatStyle) { "ranged" -> eq.rangedAttackBonus ?: 0; "magic" -> eq.magicAttackBonus ?: 0; else -> 0 }
                 }
-                val totalStrBonus     = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.strengthBonus ?: 0 } + (weapon?.strengthBonus ?: 0)
-                val totalDefBonus     = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.defenseBonus  ?: 0 } + (weapon?.defenseBonus  ?: 0)
-                val totalMagicDmgBonus = if (combatStyle == "magic") EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.magicDamageBonus ?: 0 } + (weapon?.magicDamageBonus ?: 0) else 0
+                val totalStrBonus     = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[towerEquipped[it]]?.strengthBonus ?: 0 } + (weapon?.strengthBonus ?: 0)
+                val totalDefBonus     = EquipSlot.ARMOR_SLOTS.sumOf { equipMap[towerEquipped[it]]?.defenseBonus  ?: 0 } + (weapon?.defenseBonus  ?: 0)
+                val totalMagicDmgBonus = if (combatStyle == "magic") EquipSlot.ARMOR_SLOTS.sumOf { equipMap[towerEquipped[it]]?.magicDamageBonus ?: 0 } + (weapon?.magicDamageBonus ?: 0) else 0
                 val totalRangedStrBonus = if (combatStyle == "ranged") {
-                    EquipSlot.ARMOR_SLOTS.sumOf { equipMap[equipped[it]]?.rangedStrengthBonus ?: 0 } + (weapon?.rangedStrengthBonus ?: 0)
+                    EquipSlot.ARMOR_SLOTS.sumOf { equipMap[towerEquipped[it]]?.rangedStrengthBonus ?: 0 } + (weapon?.rangedStrengthBonus ?: 0)
                 } else 0
-                val preferredArrow  = flags.equippedArrows?.takeIf { (inventory[it] ?: 0) > 0 }
+                val preferredArrow  = (action.arrowsKey ?: flags.equippedArrows)?.takeIf { (inventory[it] ?: 0) > 0 }
                 val orderedTowerArrowKeys = if (preferredArrow != null)
                     listOf(preferredArrow) + ARROW_TIERS.reversed().filter { it != preferredArrow && (inventory[it] ?: 0) > 0 }
                     else ARROW_TIERS.filter { (inventory[it] ?: 0) > 0 }
                 val availableArrows = orderedTowerArrowKeys.associateWith { inventory[it] ?: 0 }
-                val spell           = gameData.spells[flags.activeSpell]
+                val spell           = gameData.spells[action.spellName ?: flags.activeSpell]
                 val equippedFoodKeys = flags.equippedFood.keys
                 val prevFoodConsumed = sessionRepo.pendingFoodConsumed()
                 val availableFood = FoodReservation.available(inventory, equippedFoodKeys, prevFoodConsumed)
@@ -1161,6 +1216,7 @@ class QueuedSessionStarter @Inject constructor(
                     weaponAttackBonus   = totalAtkBonus,
                     weaponStrengthBonus = totalStrBonus,
                     combatStyle         = combatStyle,
+                    potionBonuses       = towerPotBonuses,
                     playerRanged        = (levels[Skills.RANGED] ?: 1) + boostRepo.combatStatBonus(Skills.RANGED, flags, levels[Skills.RANGED] ?: 1) + flags.towerAttackBonus,
                     playerMagic         = (levels[Skills.MAGIC]  ?: 1) + boostRepo.combatStatBonus(Skills.MAGIC, flags, levels[Skills.MAGIC] ?: 1) + flags.towerAttackBonus,
                     rangedGearStrengthBonus = totalRangedStrBonus,
@@ -1283,6 +1339,7 @@ class QueuedSessionStarter @Inject constructor(
         petBoostPct: Int = 0,
         petDropKey: String? = null,
         petDropChance: Double = 0.0,
+        minutesPerItem: Int = 1,
         random: Random = Random.Default,
     ): List<SessionFrame> {
         var xp = startXp
@@ -1304,7 +1361,7 @@ class QueuedSessionStarter @Inject constructor(
         }
         if (petDropKey != null && petDropChance > 0.0 && frames.isNotEmpty()) {
             // One roll per minute the craft actually runs, like gathering.
-            val rolls = CraftPetRolls.rolls(qty, efficiency)
+            val rolls = CraftPetRolls.rolls(qty * minutesPerItem, efficiency)
             val hits = CraftPetRolls.hits(rolls, petDropChance, random)
             val last = frames.last()
             frames[frames.size - 1] = last.copy(
@@ -1350,10 +1407,7 @@ class QueuedSessionStarter @Inject constructor(
     private fun scaledTowerEnemies(floor: Int): Map<String, EnemyData> =
         TowerScaling.scaledEnemies(floor, gameData.enemies)
 
-    private val ARROW_TIERS = listOf(
-        "runite_arrow", "adamantite_arrow", "mithril_arrow",
-        "steel_arrow", "iron_arrow", "bronze_arrow",
-    )
+    private val ARROW_TIERS = ArrowStats.TIERS_BEST_FIRST
 
     private val ARROW_STRENGTH_BONUS = ArrowStats.STRENGTH_BONUS
 }

@@ -9,6 +9,8 @@ import com.fantasyidler.data.model.SkillSession
 import com.fantasyidler.notification.SessionNotificationManager
 import com.fantasyidler.util.GameStrings
 import com.fantasyidler.repository.NotificationPrefsRepository
+import com.fantasyidler.repository.BlueprintRepository
+import com.fantasyidler.data.model.BlueprintRun
 import com.fantasyidler.repository.PetArenaQueueState
 import com.fantasyidler.repository.QueuedSessionStarter
 import com.fantasyidler.repository.SessionRepository
@@ -31,6 +33,7 @@ class SessionAlarmReceiver : BroadcastReceiver() {
     @Inject lateinit var petArenaRepository: PetArenaRepository
     @Inject lateinit var siegeRepository: SiegeRepository
     @Inject lateinit var notificationPrefs: NotificationPrefsRepository
+    @Inject lateinit var blueprintRepository: BlueprintRepository
 
     override fun onReceive(context: Context, intent: Intent) {
         // Acquire a partial wake lock so the CPU stays awake after onReceive() returns.
@@ -59,14 +62,18 @@ class SessionAlarmReceiver : BroadcastReceiver() {
         if (session == null || session.completed) return
         if (!sessionRepository.hasTrustedClock(session)) return
 
+        val blueprintStep = blueprintRepository.isRunningStep(sessionId)
         sessionRepository.markCompleted(sessionId)
         // The intent extra carries the English name baked in at scheduling time; resolve
         // the localised one from the session at fire time so notifications follow the
         // current app language (issue #1399).
         val notifName = localizedSessionName(session, skillDisplayName).ifBlank { skillDisplayName }
         // Compute how late the alarm fired so the next session can be backdated.
+        // A boss's endsAt is its full time limit; the fight really ended at bossFightEndMs, where
+        // the alarm was set, so measuring from endsAt dropped every Doze delay (issue #2257).
         val now = System.currentTimeMillis()
-        val backdateMs = maxOf(0L, now - session.endsAt)
+        val endMs = if (session.skillName == "boss") sessionRepository.bossFightEndMs(session) else session.endsAt
+        val backdateMs = maxOf(0L, now - endMs)
         val prefs = notificationPrefs.get()
         // Whether to notify is decided from what is still running once the hand-off is done,
         // not from whether this alarm started the next session: the app may already have
@@ -84,7 +91,8 @@ class SessionAlarmReceiver : BroadcastReceiver() {
             val slot = session.workerSlot.coerceAtLeast(1)
             workerQueuedSessionStarter.startNextQueued(slot)
             val stillRunning = sessionRepository.getActiveWorkerSession(slot)?.completed == false
-            if (prefs.workers && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)
+            if (blueprintStep) notifyBlueprint(sessionId, prefs.workers)
+            else if (prefs.workers && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)
         } else {
             var catchUpMs = backdateMs
             while (catchUpMs > 0) {
@@ -94,8 +102,16 @@ class SessionAlarmReceiver : BroadcastReceiver() {
             }
             queuedSessionStarter.startNextQueued(backdateMs = catchUpMs)
             val stillRunning = sessionRepository.getActiveSession()?.completed == false
-            if (prefs.skills && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)
+            if (blueprintStep) notifyBlueprint(sessionId, prefs.skills)
+            else if (prefs.skills && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)
         }
+    }
+
+    /** Blueprint steps stay silent; only a finished or paused run notifies, by its name. */
+    private suspend fun notifyBlueprint(sessionId: String, enabled: Boolean) {
+        if (!enabled) return
+        val run = blueprintRepository.runForSession(sessionId) ?: return
+        if (run.status != BlueprintRun.STATUS_RUNNING) notificationManager.showSessionComplete(run.name)
     }
 
     private fun localizedSessionName(session: SkillSession, fallback: String): String {

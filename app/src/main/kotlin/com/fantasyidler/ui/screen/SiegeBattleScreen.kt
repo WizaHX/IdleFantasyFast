@@ -267,12 +267,18 @@ private class FieldLayout(val width: Dp, val height: Dp, foeCount: Int, defender
     val mage = Pair(width * 0.91f, wallTop - 22.dp)
     val cauldron = Pair(width * 0.5f, wallTop - 8.dp)
 
-    /** A marching column: row 0 leads, and every row reaches the wall at [foeRest] when [approach] is 1. */
+    /**
+     * A marching column: row 0 leads. The whole wave reaches the wall together, so over the
+     * last quarter of the approach the rows close up into a staggered crowd against it.
+     */
     fun foe(i: Int, approach: Float): Pair<Dp, Dp> {
         val row = i / FOES_PER_ROW
         val inRow = min(FOES_PER_ROW, foes - row * FOES_PER_ROW)
-        val x = width * ((i % FOES_PER_ROW) + 1f) / (inRow + 1f)
-        val y = lerp(top + 70.dp, foeRest, approach) - 40.dp * row
+        val settle = ((approach - 0.75f) / 0.25f).coerceIn(0f, 1f)
+        val slot = width / (inRow + 1f)
+        val stagger = if (row % 2 == 1) slot * 0.5f * settle else 0.dp
+        val x = slot * ((i % FOES_PER_ROW) + 1f) + stagger
+        val y = lerp(top + 70.dp, foeRest, approach) - lerp(40.dp, 14.dp, settle) * row
         return x to y.coerceAtLeast(top + 8.dp)
     }
 
@@ -680,7 +686,7 @@ private class SiegeNames(private val context: Context, private val viewModel: Si
         else viewModel.gameData.siege.factions.firstOrNull { f.id in it.enemies }?.emoji ?: "👺"
     fun defender(d: SiegeSimulator.Defender): Pair<String, String> = when (d.kind) {
         "merc" -> (viewModel.gameData.mercenaries.firstOrNull { it.id == d.id }?.emoji ?: "⚔️") to GameStrings.mercName(context, d.id)
-        "pet"  -> (viewModel.gameData.pets[d.id]?.emoji ?: "🐾") to GameStrings.petName(context, d.id)
+        "pet"  -> (viewModel.gameData.pets[d.id]?.emoji ?: "🐾") to GameStrings.petStageName(context, d.id, viewModel.petStages.value[d.id] ?: 1)
         else   -> "💂" to context.getString(R.string.siege_guard_name)
     }
 }
