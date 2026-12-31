@@ -71,6 +71,10 @@ class SettingsViewModel @Inject constructor(
         get() = gameData.blessingBoost
         set(value) { gameData.blessingBoost = value }
 
+    var petBoost: Float
+        get() = gameData.petBoost
+        set(value) { gameData.petBoost = value }
+
     var bonusQueue: Int
         get() = gameData.bonusQueue
         set(value) { gameData.bonusQueue = value }

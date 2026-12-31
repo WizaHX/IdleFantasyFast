@@ -93,6 +93,10 @@ class GameDataRepository @Inject constructor(
             ChurchRepository.blessingBoost = value
         }
 
+    var petBoost: Float
+        get() = overridePreferences.getFloat("pet_boost", 0f)
+        set(value) { overridePreferences.edit().putFloat("pet_boost", value).apply() }
+
     var bonusQueue: Int
         get() = overridePreferences.getInt("bonus_queue", 0)
         set(value) { overridePreferences.edit().putInt("bonus_queue", value).apply() }

@@ -179,7 +179,7 @@ class PetArenaRepository @Inject constructor(
             val pet = owned[id] ?: return@mapNotNull null
             val data = gameData.pets[id] ?: return@mapNotNull null
             val fraction = PetBattle.restedFraction(pet.hpFraction, pet.hpAt, now)
-            val fighter = PetBattle.petFighter(data, pet.xp, if (wellFed) pet.wellFed else 0, pet.ascension)
+            val fighter = PetBattle.petFighter(data, pet.xp, if (wellFed) pet.wellFed else 0, pet.ascension, petBoost = gameData.petBoost)
             Entrant(fighter, (fraction * fighter.maxHp).toInt(), fraction)
         }
         return if (team.isEmpty()) null else team.filter { it.hp > 0 }
@@ -444,7 +444,7 @@ class PetArenaRepository @Inject constructor(
         val owned = pets.associateBy { it.id }
         val team = (if (ultimate != null) flags.petChallengeTeam else flags.petTeam).mapNotNull { id ->
             val pet = owned[id] ?: return@mapNotNull null
-            gameData.pets[id]?.let { PetBattle.petFighter(it, pet.xp, ascension = pet.ascension) }
+            gameData.pets[id]?.let { PetBattle.petFighter(it, pet.xp, ascension = pet.ascension, petBoost = gameData.petBoost) }
         }
         if (team.isEmpty()) return null
         return (1..ESTIMATE_RUNS).map { seed ->

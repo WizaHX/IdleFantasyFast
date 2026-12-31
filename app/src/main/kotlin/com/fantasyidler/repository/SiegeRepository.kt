@@ -366,7 +366,7 @@ class SiegeRepository @Inject constructor(
             val owned = pets.firstOrNull { it.id == id } ?: return@let
             val pd = gameData.pets[id] ?: return@let
             if (out.size >= slots) return@let
-            val f = PetBattle.petFighter(pd, owned.xp, ascension = owned.ascension)
+            val f = PetBattle.petFighter(pd, owned.xp, ascension = owned.ascension, petBoost = gameData.petBoost)
             out += SiegeSimulator.Defender(
                 id = id, kind = "pet", style = pd.battleType,
                 attack = f.attack, maxHit = max(1, 1 + f.attack * 72 / 640), defense = f.defense, maxHp = f.maxHp * 4,

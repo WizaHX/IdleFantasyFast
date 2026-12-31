@@ -151,11 +151,16 @@ object PetBattle {
         )
     }
 
-    fun petFighter(pet: PetData, xp: Long, wellFed: Int = 0, ascension: Int = 0): Fighter {
+    fun petFighter(pet: PetData, xp: Long, wellFed: Int = 0, ascension: Int = 0, petBoost: Float = 0f): Fighter {
         val f = fighter(pet.id, pet.battleType, level(xp), pet.baseAttack, pet.baseDefense, pet.baseHp, rarityMultiplier(battleRarity(pet, ascension)))
-        if (wellFed <= 0) return f
-        val m = 1 + wellFed / 100.0
-        return f.copy(attack = (f.attack * m).roundToInt(), defense = (f.defense * m).roundToInt(), wellFed = wellFed)
+        val multiplier = 1.0 + petBoost
+        val fedMultiplier = 1.0 + wellFed.coerceAtLeast(0) / 100.0
+        return f.copy(
+            attack = (f.attack * fedMultiplier * multiplier).roundToInt(),
+            defense = (f.defense * fedMultiplier * multiplier).roundToInt(),
+            maxHp = (f.maxHp * multiplier).roundToInt(),
+            wellFed = wellFed.coerceAtLeast(0),
+        )
     }
 
     // ------------------------------------------------------------------ wounds, rest and treats

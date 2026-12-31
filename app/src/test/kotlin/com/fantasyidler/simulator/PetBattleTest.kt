@@ -34,6 +34,16 @@ class PetBattleTest {
 
     // ------------------------------------------------------------------ progression
 
+    @Test fun petBoostScalesCombatStatsAndStacksWithFood() {
+        val pet = PetData("test", "Test", "", "", "", "xp", "all", 5,
+            baseAttack = 704, baseDefense = 640, baseHp = 320)
+        val base = PetBattle.petFighter(pet, 0)
+        assertEquals(base.copy(attack = 100, defense = 91, maxHp = 111),
+            PetBattle.petFighter(pet, 0, petBoost = 0.01f))
+        assertEquals(base.copy(attack = 495, defense = 450, maxHp = 440, wellFed = 25),
+            PetBattle.petFighter(pet, 0, wellFed = 25, petBoost = 3f))
+    }
+
     @Test
     fun `skill boosts grow from the base at level 1 to double at 99`() {
         assertEquals(10, PetBattle.boostPercent(10, 0L))

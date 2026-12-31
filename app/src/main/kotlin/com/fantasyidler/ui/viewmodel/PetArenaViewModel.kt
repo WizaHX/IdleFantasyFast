@@ -205,7 +205,7 @@ class PetArenaViewModel @Inject constructor(
         val pets = owned.mapNotNull { pet ->
             val data = gameData.pets[pet.id] ?: return@mapNotNull null
             val level = PetBattle.level(pet.xp)
-            val f = PetBattle.petFighter(data, pet.xp, ascension = pet.ascension)
+            val f = PetBattle.petFighter(data, pet.xp, ascension = pet.ascension, petBoost = gameData.petBoost)
             val floor = XpTable.xpForLevel(level)
             val next = if (level >= PetBattle.MAX_LEVEL) floor else XpTable.xpForLevel(level + 1)
             ArenaPetUi(

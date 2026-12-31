@@ -470,6 +470,31 @@ fun SettingsScreen(
                 },
             )
 
+            var petBoost by remember { mutableStateOf(viewModel.petBoost.toString()) }
+            SettingsItem(
+                icon = Icons.Outlined.Palette,
+                title = "Boost Pets",
+                subtitle = "",
+                trailing = {
+                    OutlinedTextField(
+                        value = petBoost,
+                        onValueChange = {
+                            val value = it.toFloatOrNull()
+                            if (it.isEmpty() || it == "." || (value != null && value.isFinite() && value >= 0f)) {
+                                petBoost = it
+                                if (it.isEmpty() || value != null) {
+                                    viewModel.petBoost = value ?: 0f
+                                }
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.width(150.dp),
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        singleLine = true,
+                    )
+                },
+            )
+
             var bonusQueue by remember { mutableStateOf(viewModel.bonusQueue.toString()) }
             SettingsItem(
                 icon = Icons.Outlined.Palette,
