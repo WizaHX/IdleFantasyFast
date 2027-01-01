@@ -9,6 +9,7 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 
 /**
@@ -42,17 +43,8 @@ class PlayerLock {
 
     // Reward helpers already acquire this lock. Only the transaction holding it
     // may call those helpers without waiting on itself.
-    suspend inline fun <T> withLock(action: () -> T): T {
-        // Keep one inline call site. Duplicating large suspend bodies here also
-        // duplicates their state machines in every unoptimized debug build.
-        val acquire = !ownedByBatch()
-        if (acquire) mutex.lock()
-        try {
-            return action()
-        } finally {
-            if (acquire) mutex.unlock()
-        }
-    }
+    suspend inline fun <T> withLock(action: () -> T): T =
+        if (ownedByBatch()) action() else mutex.withLock { action() }
 }
 
 // Expose the latest player to every repository in a batch, flushing once at commit.
