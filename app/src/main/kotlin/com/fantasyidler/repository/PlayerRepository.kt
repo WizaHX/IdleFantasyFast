@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
@@ -111,7 +111,31 @@ class PlayerRepository @Inject constructor(
     private val boostRepo: BoostRepository,
     private val appDatabase: AppDatabase,
 ) {
-    val playerMutex = Mutex()
+    val playerMutex = PlayerLock()
+
+    internal suspend fun <T> sessionBatch(block: suspend () -> T): T {
+        // Farming can hold Room while taking the player lock. Other actions take
+        // the lock first. Never suspend waiting for one while holding the other.
+        val lock = playerMutex.mutex
+        while (true) {
+            var acquired = false
+            try {
+                val committed = appDatabase.withTransaction {
+                    acquired = lock.tryLock()
+                    if (!acquired) return@withTransaction null
+                    val batch = SessionBatch(playerMutex)
+                    val result = withContext(batch) { block() }
+                    if (batch.dirty) playerDao.upsert(checkNotNull(batch.player))
+                    Result.success(result)
+                }
+                if (committed != null) return committed.getOrThrow()
+            } finally {
+                if (acquired) lock.unlock()
+            }
+            // Wait our turn outside Room before retrying an empty transaction.
+            lock.withLock { }
+        }
+    }
 
     private fun syncEnchantsFrom(player: Player) {
         try {
@@ -456,10 +480,19 @@ class PlayerRepository @Inject constructor(
         }
 
     /** Adds loot to the inventory; heirlooms are unique and never stack past one. */
-    private fun grantItems(inventory: MutableMap<String, Int>, items: Map<String, Int>) {
+    private fun grantItems(
+        inventory: MutableMap<String, Int>,
+        items: Map<String, Int>,
+        granted: MutableMap<String, Int>? = null,
+    ) {
         for ((item, qty) in items) {
-            inventory[item] = if (gameData.equipment[item]?.heirloomSkill != null) 1
-                              else (inventory[item] ?: 0) + qty
+            val before = inventory[item] ?: 0
+            val unique = gameData.equipment[item]?.heirloomSkill != null
+            inventory[item] = if (unique) 1 else before + qty
+            // A boosted roll or a duplicate in an imported backlog must not give
+            // the receipt or loot quests credit for a second heirloom.
+            val added = if (unique) (1 - before).coerceIn(0, 1) else qty
+            if (granted != null && added != 0) granted[item] = (granted[item] ?: 0) + added
         }
     }
 
@@ -486,7 +519,6 @@ class PlayerRepository @Inject constructor(
         val efficiencyItems = if (efficiencyMultiplier == 1.0f) itemsGained
             else itemsGained.mapValues { (_, v) -> (v * efficiencyMultiplier).roundToInt().coerceAtLeast(1) }
         val scaledItems = scaleLootWithSigils(efficiencyItems, sigils)
-        grantedItems?.let { out -> for ((k, v) in scaledItems) out[k] = (out[k] ?: 0) + v }
 
         val levels: MutableMap<String, Int>  = json.decodeFromString(player.skillLevels)
         val xpMap: MutableMap<String, Long>  = json.decodeFromString(player.skillXp)
@@ -507,7 +539,7 @@ class PlayerRepository @Inject constructor(
             }
         }
 
-        grantItems(inventory, scaledItems)
+        grantItems(inventory, scaledItems, grantedItems)
 
         var newFlags = if (applyXpBoosts) mirrorHeirloomXp(
             flags, equipped, mapOf(skillName to boostedXp),
@@ -1497,7 +1529,6 @@ class PlayerRepository @Inject constructor(
         val efficiencyItems = if (efficiencyMultiplier == 1.0f) itemsGained
             else itemsGained.mapValues { (_, v) -> (v * efficiencyMultiplier).roundToInt().coerceAtLeast(1) }
         val scaledItems = scaleLootWithSigils(efficiencyItems, sigils)
-        grantedItems?.let { out -> for ((k, v) in scaledItems) out[k] = (out[k] ?: 0) + v }
 
         val levels:    MutableMap<String, Int>  = json.decodeFromString(player.skillLevels)
         val xpMap:     MutableMap<String, Long> = json.decodeFromString(player.skillXp)
@@ -1525,7 +1556,7 @@ class PlayerRepository @Inject constructor(
                 }
             }
         }
-        grantItems(inventory, scaledItems)
+        grantItems(inventory, scaledItems, grantedItems)
 
         var newFlags = mirrorHeirloomXp(
             flags, equipped, awardedXp,

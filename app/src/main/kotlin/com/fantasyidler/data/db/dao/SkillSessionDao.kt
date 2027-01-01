@@ -80,6 +80,21 @@ interface SkillSessionDao {
     @Query("DELETE FROM skill_sessions WHERE session_id = :sessionId")
     suspend fun delete(sessionId: String)
 
+    @Query("SELECT * FROM skill_sessions WHERE session_id IN (:ids)")
+    suspend fun byIds(ids: List<String>): List<SkillSession>
+
+    @Query("SELECT session_id FROM skill_sessions WHERE user_id = 1")
+    suspend fun allIds(): List<String>
+
+    @Query("SELECT session_id FROM skill_sessions WHERE completed = 1 AND user_id = 1 AND worker_slot = 0 ORDER BY started_at ASC, rowid ASC")
+    suspend fun completedIds(): List<String>
+
+    @Query("SELECT * FROM skill_sessions WHERE session_id IN (:ids) AND completed = 1 AND user_id = 1 AND worker_slot = 0 ORDER BY started_at ASC, rowid ASC")
+    suspend fun completedBatch(ids: List<String>): List<SkillSession>
+
+    @Query("DELETE FROM skill_sessions WHERE session_id IN (:ids) AND completed = 1 AND user_id = 1 AND worker_slot = 0")
+    suspend fun deleteCompleted(ids: List<String>): Int
+
     @Query("DELETE FROM skill_sessions")
     suspend fun deleteAll()
 }

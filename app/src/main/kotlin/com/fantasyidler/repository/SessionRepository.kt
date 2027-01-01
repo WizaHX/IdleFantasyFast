@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -44,7 +45,8 @@ class SessionRepository @Inject constructor(
     fun activeWorkerSessionFlow(slot: Int): Flow<SkillSession?> =
         sessionDao.observeActiveWorkerSession(slot)
 
-    suspend fun getActiveSession(): SkillSession? = sessionDao.getActiveSession()
+    suspend fun getActiveSession(): SkillSession? =
+        coroutineContext[SessionBatch]?.latest ?: sessionDao.getActiveSession()
 
     suspend fun getActiveWorkerSession(slot: Int): SkillSession? =
         sessionDao.getActiveWorkerSession(slot)
@@ -105,7 +107,7 @@ class SessionRepository @Inject constructor(
         consumedMaterials: String? = null,
     ): SkillSession {
         val now = System.currentTimeMillis()
-        val startedAt = now - backdateMs
+        val startedAt = (coroutineContext[SessionBatch]?.timelineNow ?: now) - backdateMs
         val session = SkillSession(
             sessionId    = UUID.randomUUID().toString(),
             skillName    = skillName,
@@ -123,6 +125,10 @@ class SessionRepository @Inject constructor(
             consumedMaterials = consumedMaterials,
         )
         sessionDao.insert(session)
+        coroutineContext[SessionBatch]?.let { batch ->
+            batch.latest = session
+            batch.combat?.inserted(session, json, heirloomKeys)
+        }
         if (playerMutexHeld) playerRepo.stampHeirloomMirrorTargetsUnlocked(session.sessionId, weaponSlot)
         else playerRepo.stampHeirloomMirrorTargets(session.sessionId, weaponSlot)
         // Main story "upon selection" notes. Town workers start through startWorkerSession,
@@ -190,8 +196,8 @@ class SessionRepository @Inject constructor(
      * Wall-clock moment a boss fight is actually over (boss or player dead), derived
      * from the pre-simulated frames. endsAt is only the cosmetic full-duration end.
      */
-    fun bossFightEndMs(session: SkillSession): Long = try {
-        val frames: List<SessionFrame> = json.decodeFromString(session.frames)
+    fun bossFightEndMs(session: SkillSession, decoded: List<SessionFrame>? = null): Long = try {
+        val frames: List<SessionFrame> = decoded ?: json.decodeFromString(session.frames)
         val durMin     = (gameData.combatBoss(session.activityKey)?.durationMinutes ?: 60).coerceAtLeast(1)
         val perFrameMs = ((session.endsAt - session.startedAt) / durMin).coerceAtLeast(1L)
         val offset     = CombatSimulator.bossEndAlarmOffsetMs(frames, durMin, perFrameMs)
@@ -202,14 +208,14 @@ class SessionRepository @Inject constructor(
      * Real time the player waited for this session: boss/dungeon/tower sessions that ended early
      * (kill or death) stop at the alarm offset; everything else runs endsAt - startedAt.
      */
-    fun realDurationMs(session: SkillSession): Long {
+    fun realDurationMs(session: SkillSession, decoded: List<SessionFrame>? = null): Long {
         val full = (session.endsAt - session.startedAt).coerceAtLeast(0L)
         if (session.isWorkerSession) return full
         return try {
             when (session.skillName) {
-                "boss"            -> (bossFightEndMs(session) - session.startedAt).coerceIn(0L, full)
+                "boss"            -> (bossFightEndMs(session, decoded) - session.startedAt).coerceIn(0L, full)
                 "combat", "tower" -> {
-                    val frames: List<SessionFrame> = json.decodeFromString(session.frames)
+                    val frames: List<SessionFrame> = decoded ?: json.decodeFromString(session.frames)
                     val offset = CombatSimulator.deathAlarmOffsetMs(frames, (full / 60).coerceAtLeast(1L))
                     if (offset != null) minOf(full, offset) else full
                 }
@@ -225,7 +231,7 @@ class SessionRepository @Inject constructor(
      * unique before the first is collected (issue #1618).
      */
     suspend fun pendingHeirloomKeys(): Set<String> {
-        val heirloomKeys = gameData.equipment.filterValues { it.heirloomSkill != null }.keys
+        pendingCombat()?.let { return it.heirlooms }
         if (heirloomKeys.isEmpty()) return emptySet()
         return sessionDao.getAllSessions().flatMapTo(mutableSetOf()) { session ->
             try {
@@ -234,6 +240,11 @@ class SessionRepository @Inject constructor(
             } catch (_: Exception) { emptyList() }
         }
     }
+
+    private val heirloomKeys by lazy { gameData.equipment.filterValues { it.heirloomSkill != null }.keys }
+
+    private suspend fun pendingCombat(): PendingCombat? =
+        coroutineContext[SessionBatch]?.combat?.also { it.load(sessionDao, json, heirloomKeys) }
 
     /**
      * True when [session]'s completion time is consistent with its monotonic anchor.
@@ -279,13 +290,7 @@ class SessionRepository @Inject constructor(
             val endMs = if (session.skillName == "boss") bossFightEndMs(session) else session.endsAt
             if (now >= endMs && hasTrustedClock(session)) {
                 markCompleted(session.sessionId)
-                var catchUpMs = now - endMs
-                while (catchUpMs > 0) {
-                    val used = try { starter.insertNextQueuedAsOffline(catchUpMs) } catch (_: Exception) { 0L }
-                    if (used == 0L) break
-                    catchUpMs -= used
-                }
-                try { starter.startNextQueued(backdateMs = catchUpMs.coerceAtLeast(0L)) } catch (_: Exception) {}
+                starter.catchUp(session.sessionId, endMs)
             }
         } else if (session != null && session.completed) {
             // The session already finished but the next queued item never started (e.g. the
@@ -295,13 +300,7 @@ class SessionRepository @Inject constructor(
             // pushed the queue's schedule late (issue #1739).
             if (hasTrustedClock(session)) {
                 val endMs = if (session.skillName == "boss") bossFightEndMs(session) else session.endsAt
-                var catchUpMs = maxOf(0L, now - endMs)
-                while (catchUpMs > 0) {
-                    val used = try { starter.insertNextQueuedAsOffline(catchUpMs) } catch (_: Exception) { 0L }
-                    if (used == 0L) break
-                    catchUpMs -= used
-                }
-                try { starter.startNextQueued(backdateMs = catchUpMs) } catch (_: Exception) {}
+                starter.catchUp(session.sessionId, endMs)
             } else {
                 try { starter.startNextQueued() } catch (_: Exception) {}
             }
@@ -342,13 +341,7 @@ class SessionRepository @Inject constructor(
         if (session.completed) {
             if (!hasTrustedClock(session)) return
             val endMs = if (session.skillName == "boss") bossFightEndMs(session) else session.endsAt
-            var catchUpMs = maxOf(0L, System.currentTimeMillis() - endMs)
-            while (catchUpMs > 0) {
-                val used = try { starter.insertNextQueuedAsOffline(catchUpMs) } catch (_: Exception) { 0L }
-                if (used == 0L) break
-                catchUpMs -= used
-            }
-            try { starter.startNextQueued(backdateMs = catchUpMs) } catch (_: Exception) { markCompleted(session.sessionId) }
+            starter.catchUp(session.sessionId, endMs)
             return
         }
         // Boss sessions: endsAt is cosmetic (full duration). The session really ends
@@ -361,13 +354,7 @@ class SessionRepository @Inject constructor(
                 // Fast-forward the offline window like the generic path below, or a repeat
                 // chain (x100 boss runs) advances only one fight per app launch when the OS
                 // suppresses alarms for a killed app (Discord report, Aug 2026).
-                var catchUpMs = System.currentTimeMillis() - fightEndMs
-                while (catchUpMs > 0) {
-                    val used = try { starter.insertNextQueuedAsOffline(catchUpMs) } catch (_: Exception) { 0L }
-                    if (used == 0L) break
-                    catchUpMs -= used
-                }
-                try { starter.startNextQueued(backdateMs = catchUpMs) } catch (_: Exception) { }
+                starter.catchUp(session.sessionId, fightEndMs)
             } else {
                 scheduleAlarm(session.sessionId, fightEndMs, session.skillName)
             }
@@ -377,13 +364,7 @@ class SessionRepository @Inject constructor(
         try {
             if (now >= session.endsAt && hasTrustedClock(session)) {
                 markCompleted(session.sessionId)
-                var catchUpMs = now - session.endsAt
-                while (catchUpMs > 0) {
-                    val used = starter.insertNextQueuedAsOffline(catchUpMs)
-                    if (used == 0L) break
-                    catchUpMs -= used
-                }
-                starter.startNextQueued(backdateMs = catchUpMs)
+                starter.catchUp(session.sessionId, session.endsAt)
             } else {
                 scheduleAlarm(session.sessionId, session.endsAt, session.skillName)
             }
@@ -443,6 +424,19 @@ class SessionRepository @Inject constructor(
         pruneMirrorStamps()
     }
 
+    internal suspend fun completedIds() = sessionDao.completedIds()
+
+    internal suspend fun completedBatch(ids: List<String>): List<SkillSession> {
+        require(ids.size in 1..SESSION_BATCH_SIZE)
+        return sessionDao.completedBatch(ids).also { check(it.size == ids.size) }
+    }
+
+    internal suspend fun deleteCollected(ids: List<String>) {
+        require(ids.size in 1..SESSION_BATCH_SIZE)
+        check(sessionDao.deleteCompleted(ids) == ids.size)
+        pruneMirrorStamps()
+    }
+
     /** Delete a completed session after rewards have been applied. */
     suspend fun deleteSession(sessionId: String) {
         cancelAlarm(sessionId)
@@ -456,7 +450,7 @@ class SessionRepository @Inject constructor(
     }
 
     private suspend fun pruneMirrorStamps() =
-        playerRepo.pruneHeirloomMirrorTargets(sessionDao.getAllSessions().mapTo(mutableSetOf()) { it.sessionId })
+        playerRepo.pruneHeirloomMirrorTargets(sessionDao.allIds().toSet())
 
     suspend fun insertSession(session: SkillSession) = sessionDao.insert(session)
 
@@ -478,6 +472,7 @@ class SessionRepository @Inject constructor(
      * phantom full supply (issue #1960).
      */
     suspend fun pendingFoodConsumed(): Map<String, Int> {
+        pendingCombat()?.let { return it.food }
         val sessions = try {
             getAllCompletedSessions()
         } catch (_: Exception) {

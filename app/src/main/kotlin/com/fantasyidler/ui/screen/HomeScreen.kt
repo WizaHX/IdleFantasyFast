@@ -130,6 +130,9 @@ fun HomeScreen(
     viewModel: HomeViewModel = hiltViewModel(),
 ) {
     val state            by viewModel.uiState.collectAsState()
+    val catchUpFailed by viewModel.catchUpFailed.collectAsState()
+    val catchUpCount by viewModel.catchUpCount.collectAsState()
+    val collectionProgress by viewModel.collectionProgress.collectAsState()
     var showRecentLog by remember { mutableStateOf(false) }
     val context           = LocalContext.current
 
@@ -981,11 +984,20 @@ fun HomeScreen(
             }
 
             // ── Collect button ───────────────────────────────────────────
+            if (catchUpFailed) Text(stringResource(R.string.session_catch_up_interrupted))
+            catchUpCount?.let { count ->
+                Text(stringResource(R.string.session_catch_up_count, count))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            collectionProgress?.let { (done, total) ->
+                Text(stringResource(R.string.session_collect_progress, done, total))
+                LinearProgressIndicator(progress = { done.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+            }
             if (state.pendingCollectCount > 0) {
                 val n = state.pendingCollectCount
                 Button(
                     onClick  = viewModel::collectSession,
-                    enabled  = !state.isCollecting,
+                    enabled  = !state.isCollecting && catchUpCount == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (state.isCollecting) {

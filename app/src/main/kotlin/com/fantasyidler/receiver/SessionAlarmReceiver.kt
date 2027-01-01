@@ -71,9 +71,7 @@ class SessionAlarmReceiver : BroadcastReceiver() {
         // Compute how late the alarm fired so the next session can be backdated.
         // A boss's endsAt is its full time limit; the fight really ended at bossFightEndMs, where
         // the alarm was set, so measuring from endsAt dropped every Doze delay (issue #2257).
-        val now = System.currentTimeMillis()
         val endMs = if (session.skillName == "boss") sessionRepository.bossFightEndMs(session) else session.endsAt
-        val backdateMs = maxOf(0L, now - endMs)
         val prefs = notificationPrefs.get()
         // Whether to notify is decided from what is still running once the hand-off is done,
         // not from whether this alarm started the next session: the app may already have
@@ -94,13 +92,7 @@ class SessionAlarmReceiver : BroadcastReceiver() {
             if (blueprintStep) notifyBlueprint(sessionId, prefs.workers)
             else if (prefs.workers && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)
         } else {
-            var catchUpMs = backdateMs
-            while (catchUpMs > 0) {
-                val used = try { queuedSessionStarter.insertNextQueuedAsOffline(catchUpMs) } catch (_: Exception) { 0L }
-                if (used == 0L) break
-                catchUpMs -= used
-            }
-            queuedSessionStarter.startNextQueued(backdateMs = catchUpMs)
+            queuedSessionStarter.catchUp(session.sessionId, endMs)
             val stillRunning = sessionRepository.getActiveSession()?.completed == false
             if (blueprintStep) notifyBlueprint(sessionId, prefs.skills)
             else if (prefs.skills && (prefs.everySession || !stillRunning)) notificationManager.showSessionComplete(notifName)

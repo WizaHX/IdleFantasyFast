@@ -27,6 +27,7 @@ import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.data.model.SkillSession
 import com.fantasyidler.data.model.Skills
 import com.fantasyidler.repository.BlueprintRepository
+import com.fantasyidler.repository.collectSessionBatches
 import com.fantasyidler.repository.PetArenaCollectResult
 import com.fantasyidler.repository.PetArenaRepository
 import com.fantasyidler.repository.SiegeCollectResult
@@ -366,6 +367,9 @@ class HomeViewModel @Inject constructor(
     private val farmingRepo: FarmingRepository,
 ) : ViewModel() {
 
+    val catchUpFailed: StateFlow<Boolean> = queuedSessionStarter.catchUpFailed
+    val catchUpCount: StateFlow<Int?> = queuedSessionStarter.catchUpCount
+    val collectionProgress = MutableStateFlow<Pair<Int, Int>?>(null)
     private val _extra = MutableStateFlow(HomeUiState())
 
     // Session id to its combat style, so the frames aren't decoded on every player update.
@@ -799,10 +803,12 @@ class HomeViewModel @Inject constructor(
             // watchdog's way so the queue catches up from the real end (issue #2263).
             sessionRepo.completeOverdueSessions(queuedSessionStarter)
 
+            if (catchUpFailed.value && sessionRepo.getActiveSession()?.completed == true) return@launch
             // A step that ended but isn't banked yet belongs to its run, not this collect.
             val stepIds = blueprintRepo.activeStepIds()
-            val sessions = sessionRepo.getAllCompletedSessions().filterNot { it.sessionId in stepIds }
-            if (sessions.isEmpty()) return@launch
+            val ids = sessionRepo.completedIds().filterNot { it in stepIds }
+            if (ids.isEmpty()) return@launch
+            collectionProgress.value = 0 to ids.size
 
             // Refresh guild dailies before recording any session progress so that any
             // sessions collected after the 6am cutoff are written to today's daily IDs,
@@ -829,48 +835,91 @@ class HomeViewModel @Inject constructor(
             val acc = CollectAcc()
 
             val currentLevelsForVoidCheck = playerRepo.getSkillLevels()
-            for (session in sessions) {
-                val frames: List<SessionFrame> = json.decodeFromString(session.frames)
-                // Level dropped mid-session (prestige): only the XP is forfeited — loot, coins,
-                // kills, and quest progress still pay out. Zeroing happens at each branch's XP
-                // application point because combat style detection needs the raw per-skill XP.
-                val grantXp = isSkillSessionStillEligible(session, currentLevelsForVoidCheck, gameData)
-                if (!grantXp) acc.voidedSessionIds += session.sessionId
-                when (session.skillName) {
-                    "tower"  -> collectTowerSession(session, frames, grantXp, ctx, acc)
-                    "boss"   -> collectBossSession(session, frames, grantXp, ctx, acc)
-                    "combat" -> collectDungeonSession(session, frames, grantXp, ctx, acc)
-                    "expedition" -> {
-                        val result = collectExpeditionSession(
-                            session = session,
-                            frames = if (grantXp) frames else frames.map { it.copy(xpGain = 0, xpBySkill = emptyMap()) },
-                            petIds = ctx.petIds,
-                            flags = ctx.flags,
-                            awardedCapes = acc.awardedCapes,
-                            combinedXpBySkill = acc.combinedXpBySkill,
-                            combinedItems = acc.combinedItems
-                        )
-                        if (result.petFoundName != null) acc.petFoundName = result.petFoundName
-                        acc.expeditionNoteLines = result.noteLines
-                        acc.expeditionUnlockMessage = result.unlockMessage
+            val rareActivities = mutableSetOf<Pair<String, String>>()
+            val runNames = mutableListOf<String>()
+            var durationMs = 0L
+            lateinit var last: SkillSession
+            // Settle a finished blueprint only once all its released steps have paid out.
+            val remainingIds = ids.toMutableSet()
+            collectSessionBatches(playerRepo, sessionRepo, ids, { collectionProgress.value = it to ids.size }) { sessions ->
+                last = sessions.last()
+                for (session in sessions) {
+                    val frames: List<SessionFrame> = json.decodeFromString(session.frames)
+                    // Level dropped mid-session (prestige): only the XP is forfeited — loot, coins,
+                    // kills, and quest progress still pay out. Zeroing happens at each branch's XP
+                    // application point because combat style detection needs the raw per-skill XP.
+                    val grantXp = isSkillSessionStillEligible(session, currentLevelsForVoidCheck, gameData)
+                    if (!grantXp) acc.voidedSessionIds += session.sessionId
+                    when (session.skillName) {
+                        "tower"  -> collectTowerSession(session, frames, grantXp, ctx, acc)
+                        "boss"   -> collectBossSession(session, frames, grantXp, ctx, acc)
+                        "combat" -> collectDungeonSession(session, frames, grantXp, ctx, acc)
+                        "expedition" -> {
+                            val result = collectExpeditionSession(
+                                session = session,
+                                frames = if (grantXp) frames else frames.map { it.copy(xpGain = 0, xpBySkill = emptyMap()) },
+                                petIds = ctx.petIds,
+                                flags = ctx.flags,
+                                awardedCapes = acc.awardedCapes,
+                                combinedXpBySkill = acc.combinedXpBySkill,
+                                combinedItems = acc.combinedItems
+                            )
+                            if (result.petFoundName != null) acc.petFoundName = result.petFoundName
+                            acc.expeditionNoteLines = result.noteLines
+                            acc.expeditionUnlockMessage = result.unlockMessage
+                        }
+                        Skills.MERCANTILE -> collectMercantileSession(session, frames, grantXp, ctx, acc)
+                        else -> collectGenericSkillSession(session, frames, grantXp, ctx, acc)
                     }
-                    Skills.MERCANTILE -> collectMercantileSession(session, frames, grantXp, ctx, acc)
-                    else -> collectGenericSkillSession(session, frames, grantXp, ctx, acc)
+                    playerRepo.recordHiddenSessionStats(session, frames)
+                    durationMs += sessionRepo.realDurationMs(session, frames)
+                    rareActivities.add(session.skillName to session.activityKey)
                 }
-                playerRepo.recordHiddenSessionStats(session, frames)
-            }
 
-            for (session in sessions) sessionRepo.deleteSession(session.sessionId)
-            val blueprintSettled = blueprintRepo.settleCollected(sessions.mapTo(mutableSetOf()) { it.sessionId })
-            acc.combinedItems.dropCounts(blueprintSettled.usedItems)
+                val pageIds = sessions.mapTo(mutableSetOf()) { it.sessionId }
+                remainingIds.removeAll(pageIds)
+                val held = blueprintRepo.state().runs.values
+                    .filter { run -> run.heldSessionIds.any { it in remainingIds } }
+                    .flatMapTo(mutableSetOf()) { it.heldSessionIds }
+                val settled = blueprintRepo.settleCollected(pageIds - held)
+                runNames.addAll(settled.runNames)
+                acc.combinedItems.dropCounts(settled.usedItems)
+                if (acc.dailyKills.isNotEmpty()) {
+                    playerRepo.recordDailyKills(acc.dailyKills)
+                    acc.dailyKills.clear()
+                }
+
+                // ── Recent sessions log ───────────────────────────────────────
+                val newEntries = sessions.takeLast(10).map { s ->
+                    val activityDisplay = when (s.skillName) {
+                        "boss"       -> GameStrings.bossName(context, s.activityKey)
+                        "combat"     -> GameStrings.dungeonName(context, s.activityKey)
+                        "expedition" -> gameData.skillingDungeons[s.activityKey]?.displayName
+                        else         -> null
+                    } ?: s.activityKey.replace("_", " ").split(" ")
+                        .joinToString(" ") { it.replaceFirstChar { c -> c.titlecase() } }
+                    RecentSession(
+                        skillName = s.skillName,
+                        activityDisplayName = activityDisplay,
+                        activityKey = s.activityKey,
+                        combatStyle = if (s.skillName == "combat" || s.skillName == "boss") {
+                            try { sessionCombatStyle(json.decodeFromString<List<SessionFrame>>(s.frames), gameData.equipment) }
+                            catch (_: Exception) { null }
+                        } else null,
+                    )
+                }
+                val updatedFlags = playerRepo.getFlags()
+                playerRepo.updateFlags(updatedFlags.copy(
+                    recentSessions = (newEntries.reversed() + updatedFlags.recentSessions).take(10),
+                ))
+            }
             queuedSessionStarter.startNextQueued()
             reconcileTowerQueue()
-            if (acc.dailyKills.isNotEmpty()) playerRepo.recordDailyKills(acc.dailyKills)
 
             val rareItemsDisplayNames = mutableSetOf<String>()
-            for (session in sessions) {
-                if (session.skillName == "boss") {
-                    val boss = gameData.combatBoss(session.activityKey)
+            for ((skillName, activityKey) in rareActivities) {
+                if (skillName == "boss") {
+                    val boss = gameData.combatBoss(activityKey)
                     val bossRareKeys = boss?.rareDrops?.map { it.item }?.toSet() ?: emptySet()
                     val bossPetKey = boss?.pet?.id
                     val combinedBossRareKeys = bossRareKeys + listOfNotNull(bossPetKey)
@@ -878,8 +927,8 @@ class HomeViewModel @Inject constructor(
                         rareItemsDisplayNames.add(GameStrings.itemName(context,key))
                     }
                 }
-                if (session.skillName == "combat") {
-                    val dungeon = gameData.combatDungeon(session.activityKey)
+                if (skillName == "combat") {
+                    val dungeon = gameData.combatDungeon(activityKey)
                     dungeon?.rareDrops?.forEach {
                         rareItemsDisplayNames.add(GameStrings.itemName(context,it.item))
                     }
@@ -893,36 +942,11 @@ class HomeViewModel @Inject constructor(
                 }
             }
 
-            // ── Recent sessions log ───────────────────────────────────────
-            val newEntries = sessions.map { s ->
-                val activityDisplay = when (s.skillName) {
-                    "boss"       -> GameStrings.bossName(context, s.activityKey)
-                    "combat"     -> GameStrings.dungeonName(context, s.activityKey)
-                    "expedition" -> gameData.skillingDungeons[s.activityKey]?.displayName
-                    else         -> null
-                } ?: s.activityKey.replace("_", " ").split(" ")
-                    .joinToString(" ") { it.replaceFirstChar { c -> c.titlecase() } }
-                RecentSession(
-                    skillName = s.skillName,
-                    activityDisplayName = activityDisplay,
-                    activityKey = s.activityKey,
-                    combatStyle = if (s.skillName == "combat" || s.skillName == "boss") {
-                        try { sessionCombatStyle(json.decodeFromString<List<SessionFrame>>(s.frames), gameData.equipment) }
-                        catch (_: Exception) { null }
-                    } else null,
-                )
-            }
-            val updatedFlags = playerRepo.getFlags()
-            playerRepo.updateFlags(updatedFlags.copy(
-                recentSessions = (newEntries.reversed() + updatedFlags.recentSessions).take(10),
-            ))
-
             // ── Build summary ─────────────────────────────────────────────
-            val n    = sessions.size
-            val last = sessions.last()
+            val n = ids.size
 
             val title = when {
-                blueprintSettled.runNames.size == 1 -> context.withAppLocale().getString(R.string.blueprint_complete_title, blueprintSettled.runNames.first())
+                runNames.size == 1 -> context.withAppLocale().getString(R.string.blueprint_complete_title, runNames.first())
                 n > 1 -> context.withAppLocale().getString(R.string.home_sessions_complete_title, n)
                 last.sessionId in acc.voidedSessionIds -> context.withAppLocale().getString(R.string.home_session_voided)
                 last.skillName == "boss" -> {
@@ -977,7 +1001,7 @@ class HomeViewModel @Inject constructor(
 
             val summary = SessionSummary(
                 title          = title,
-                durationMs     = sessions.sumOf { sessionRepo.realDurationMs(it) },
+                durationMs     = durationMs,
                 died           = acc.anyDied,
                 xpLines        = if (useTotalLabel) emptyList()
                                  else sortedXpEntries.mapIndexed { index, (skill, _) ->
@@ -1028,7 +1052,13 @@ class HomeViewModel @Inject constructor(
                 snackbarMessage = capeMessage,
                 petFoundName    = acc.petFoundName,
             ) }
+          } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+          } catch (error: Exception) {
+            android.util.Log.e("SessionBatch", "Collection interrupted", error)
+            _extra.update { it.copy(snackbarMessage = context.withAppLocale().getString(R.string.session_collection_interrupted)) }
           } finally {
+            collectionProgress.value = null
             _extra.update { it.copy(isCollecting = false) }
           }
         }

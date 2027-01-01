@@ -36,6 +36,8 @@ import com.fantasyidler.ui.screen.UNLOCK_TOLERANCE
 import com.fantasyidler.ui.viewmodel.combatLevelFrom
 import com.fantasyidler.util.toolEfficiency
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -228,7 +230,7 @@ class QueuedSessionStarter @Inject constructor(
      * Returns true if a session was started, false if the queue was empty or the
      * session couldn't be started (e.g. missing materials).
      */
-    suspend fun startNextQueued(backdateMs: Long = 0L): Boolean {
+    suspend fun startNextQueued(backdateMs: Long = 0L, expectedSessionId: String? = null): Boolean {
         playerRepo.syncEnchantOverlay()
         // Mutex covers the full dequeue + session-start so concurrent callers (alarm
         // receiver, recoverActiveSession, collectSession) can't both pass the "no running
@@ -236,6 +238,8 @@ class QueuedSessionStarter @Inject constructor(
         return playerRepo.playerMutex.withLock {
             mutex.withLock {
                 val current = sessionRepo.getActiveSession()
+                // Check under both locks so a stale alarm cannot backdate a different queue.
+                if (expectedSessionId != null && current?.sessionId != expectedSessionId) return@withLock false
                 if (current != null && !current.completed) return@withLock false
                 // An active blueprint run owns the queue until it finishes or is cancelled.
                 if (blueprintRepo.advanceUnlocked(Blueprints.PLAYER_RUN, current, blueprintSteps) == BlueprintAdvance.BLOCKED) {
@@ -372,6 +376,75 @@ class QueuedSessionStarter @Inject constructor(
         return (endMs - session.startedAt).coerceIn(1L, estimateMs)
     }
 
+    private val catchUpMutex = Mutex()
+    val catchUpCount = MutableStateFlow<Int?>(null)
+    val catchUpFailed = MutableStateFlow(false)
+
+    // Alarm, recovery and watchdog may all observe the same overdue session.
+    // Revalidate the last committed ID before spending any more offline time.
+    suspend fun catchUp(sessionId: String, endMs: Long) = catchUpMutex.withLock {
+        val now = System.currentTimeMillis()
+        var remaining = (now - endMs).coerceAtLeast(0L)
+        if (!SESSION_BATCHING_ENABLED) {
+            if (sessionRepo.getActiveSession()?.sessionId != sessionId) return@withLock
+            while (remaining > 0) {
+                val used = insertNextQueuedAsOffline(remaining)
+                if (used <= 0L) break
+                remaining -= used
+            }
+            startNextQueued(backdateMs = remaining)
+            return@withLock
+        }
+        var expected = sessionId
+        var processed = 0
+        val combat = PendingCombat()
+        try {
+            while (remaining > 0) {
+                val started = System.nanoTime()
+                var count = 0
+                val valid = playerRepo.sessionBatch {
+                    val current = sessionRepo.getActiveSession()
+                    if (current?.sessionId != expected || !current.completed) return@sessionBatch false
+                    val batch = checkNotNull(coroutineContext[SessionBatch])
+                    batch.latest = current
+                    batch.timelineNow = now
+                    combat.beginPage()
+                    batch.combat = combat
+                    while (count < SESSION_BATCH_SIZE && remaining > 0) {
+                        val used = insertNextQueuedAsOffline(remaining)
+                        if (used <= 0L) break
+                        if (processed == 0 && count == 0) catchUpCount.value = 0
+                        remaining -= used
+                        count++
+                    }
+                    expected = checkNotNull(batch.latest).sessionId
+                    true
+                }
+                if (!valid) return@withLock
+                if (count > 0) {
+                    processed += count
+                    catchUpCount.value = processed
+                    android.util.Log.d("SessionBatch", "Catch-up $count in ${(System.nanoTime() - started) / 1_000_000} ms")
+                }
+                if (count < SESSION_BATCH_SIZE) break
+                kotlinx.coroutines.yield()
+            }
+            startNextQueued(
+                backdateMs = (remaining + System.currentTimeMillis() - now).coerceAtLeast(0L),
+                expectedSessionId = expected,
+            )
+            catchUpFailed.value = false
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Leave the last committed session in place for recovery on the next tick.
+            android.util.Log.e("SessionBatch", "Catch-up stopped after $processed sessions", error)
+            catchUpFailed.value = true
+        } finally {
+            catchUpCount.value = null
+        }
+    }
+
     /**
      * Pops the next queued action and inserts it as an already-completed session,
      * provided its estimated duration fits within [remainingMs]. A Tower floor blocked
@@ -412,6 +485,13 @@ class QueuedSessionStarter @Inject constructor(
                     boostRepo.sessionFloorReductionMin(flags),
                     townRepo.playerSessionDurationMultiplier(flags),
                 )
+                // A missing definition or exhausted effigy can make startQueuedAction
+                // return without inserting anything. Never charge the previous fight.
+                suspend fun startOffline(action: QueuedAction): Boolean {
+                    val before = sessionRepo.getActiveSession()?.sessionId
+                    startQueuedAction(action, offline = true, backdateMs = remainingMs)
+                    return sessionRepo.getActiveSession()?.sessionId != before
+                }
                 // A boss repeat run (queued as one entry, tracked via PlayerFlags rather than N
                 // separate queue entries) is advanced here one fight at a time, same as the live
                 // (non-offline) chain in startNextQueued() -- returning before ever reaching the
@@ -430,10 +510,14 @@ class QueuedSessionStarter @Inject constructor(
                     val duration = estimateDuration(snapshot, sessionMsForAction(snapshot))
                     if (duration > remainingMs) return@withLock 0L
                     return@withLock try {
-                        startQueuedAction(snapshot, offline = true, backdateMs = remainingMs)
+                        if (!startOffline(snapshot)) {
+                            playerRepo.clearActiveBossRepeatUnlocked()
+                            return@withLock 0L
+                        }
                         playerRepo.updateFlagsUnlocked(playerRepo.getFlagsUnlocked().copy(activeBossRepeatIndex = flags.activeBossRepeatIndex + 1))
                         actualChargeMs(duration)
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        if (coroutineContext[SessionBatch] != null && error !is ActionNoLongerQualifiesException) throw error
                         playerRepo.clearActiveBossRepeatUnlocked()
                         0L
                     }
@@ -451,10 +535,14 @@ class QueuedSessionStarter @Inject constructor(
                     val duration = estimateDuration(snapshot, sessionMsForAction(snapshot))
                     if (duration > remainingMs) return@withLock 0L
                     return@withLock try {
-                        startQueuedAction(snapshot, offline = true, backdateMs = remainingMs)
+                        if (!startOffline(snapshot)) {
+                            playerRepo.clearActiveDungeonRepeatUnlocked()
+                            return@withLock 0L
+                        }
                         playerRepo.updateFlagsUnlocked(playerRepo.getFlagsUnlocked().copy(activeDungeonRepeatIndex = flags.activeDungeonRepeatIndex + 1))
                         duration
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        if (coroutineContext[SessionBatch] != null && error !is ActionNoLongerQualifiesException) throw error
                         playerRepo.clearActiveDungeonRepeatUnlocked()
                         0L
                     }
@@ -468,15 +556,19 @@ class QueuedSessionStarter @Inject constructor(
                 var maxAttempts = originalQueue.size
                 while (maxAttempts-- >= 0) {
                     val next = remaining.firstOrNull() ?: break
-                    remaining = remaining.drop(1)
-                    if (next.skillName == Blueprints.QUEUE_SKILL) return@withLock 0L
+                    // Preserve the unstarted head and persist any earlier refunds below.
+                    if (next.skillName == Blueprints.QUEUE_SKILL) break
                     val duration = estimateDuration(next, sessionMsForAction(next))
-                    if (duration > remainingMs) return@withLock 0L
+                    if (duration > remainingMs) break
+                    remaining = remaining.drop(1)
                     try {
                         // backdateMs = remainingMs so each fast-forwarded session in the same
                         // catch-up burst gets a distinct startedAt (now - remainingMs), staying
                         // strictly ordered by queue position instead of all colliding on "now".
-                        startQueuedAction(next, offline = true, backdateMs = remainingMs)
+                        if (!startOffline(next)) {
+                            droppedAny = true
+                            continue
+                        }
                         if (next.skillName == "boss") playerRepo.stampBossRepeatStartUnlocked(next)
                         if (next.skillName == "combat") playerRepo.stampDungeonRepeatStartUnlocked(next)
                         val finalQueue = skippedTowerActions + remaining
@@ -490,7 +582,8 @@ class QueuedSessionStarter @Inject constructor(
                         if (next.consumedMaterials.isNotEmpty()) playerRepo.addItemsUnlocked(next.consumedMaterials)
                         if (next.catalystKey != null && next.catalystQty > 0) playerRepo.addItemUnlocked(next.catalystKey, next.catalystQty)
                         droppedAny = true
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        if (coroutineContext[SessionBatch] != null) throw error
                         // Nothing was ever written to the DB, so the queue is still exactly
                         // originalQueue -- no requeue needed.
                         return@withLock 0L
