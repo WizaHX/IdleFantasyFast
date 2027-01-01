@@ -369,6 +369,7 @@ class HomeViewModel @Inject constructor(
 ) : ViewModel() {
 
     val catchUpFailed: StateFlow<Boolean> = queuedSessionStarter.catchUpFailed
+    val arenaCatchUpCount = arenaRepo.catchUpCount
     val catchUpCount: StateFlow<Int?> = queuedSessionStarter.catchUpCount
     val collectionProgress = MutableStateFlow<Pair<Int, Int>?>(null)
     private val _extra = MutableStateFlow(HomeUiState())

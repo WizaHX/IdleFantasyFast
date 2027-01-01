@@ -102,6 +102,7 @@ fun PetArenaScreen(
     viewModel: PetArenaViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+    val catchUpCount by viewModel.catchUpCount.collectAsState()
     AppBannerEffect(state.snackbarMessage, viewModel::snackbarConsumed)
     state.result?.let {
         PetArenaResultDialog(
@@ -135,6 +136,10 @@ fun PetArenaScreen(
     ) { innerPadding ->
         Box(Modifier.fillMaxSize().padding(innerPadding)) {
             when {
+                catchUpCount != null -> Column(Modifier.align(Alignment.Center), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.pet_arena_catch_up_count, catchUpCount ?: 0))
+                    LinearProgressIndicator()
+                }
                 state.isLoading       -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 state.pets.isEmpty()  -> CenteredNote(stringResource(R.string.pet_arena_locked_title), stringResource(R.string.pet_arena_locked_desc))
                 state.needsStarter    -> StarterPicker(state.pets, viewModel::chooseStarter)

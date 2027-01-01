@@ -31,8 +31,15 @@ internal class SessionBatch(val owner: PlayerLock) : AbstractCoroutineContextEle
     var latest: SkillSession? = null
     var timelineNow: Long? = null
     var combat: PendingCombat? = null
+    var arena: ArenaCheckpoint? = null
     var player: Player? = null
     var dirty = false
+}
+
+// An arena queue has a single slot. Only its final state belongs in Room.
+// A null current session means the previous fight has been paid out.
+internal class ArenaCheckpoint(val initial: SkillSession?) {
+    var current: SkillSession? = initial
 }
 
 class PlayerLock {

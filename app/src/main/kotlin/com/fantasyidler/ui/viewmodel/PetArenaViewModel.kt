@@ -189,6 +189,7 @@ class PetArenaViewModel @Inject constructor(
     private val json: Json,
 ) : ViewModel() {
 
+    val catchUpCount = arenaRepo.catchUpCount
     private val _extra = MutableStateFlow(PetArenaUiState())
 
     val uiState: StateFlow<PetArenaUiState> = combine(

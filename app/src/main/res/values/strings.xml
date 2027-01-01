@@ -4259,6 +4259,7 @@
     <string name="achievement_hidden_rest_in_pieces_desc">Clear the Hard Undead Crypt without letting any enemy rise again</string>
     <string name="achievement_hidden_iron_stomach_name">Iron Stomach</string>
     <string name="achievement_hidden_iron_stomach_desc">Clear a Hard rung eating 225 food or fewer</string>
+    <string name="pet_arena_catch_up_count">Pet Arena • %1$d fights processed</string>
     <string name="session_catch_up_count">Catching up… %1$d sessions processed</string>
     <string name="session_collect_progress">Collecting rewards… %1$d / %2$d</string>
     <string name="session_collection_interrupted">Collection stopped. Tap Collect to retry any remaining sessions.</string>

@@ -49,7 +49,11 @@ class SessionAlarmReceiver : BroadcastReceiver() {
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                processSessionAlarm(sessionId, skillDisplayName)
+                if (intent.getBooleanExtra(KEY_ARENA_RETRY, false)) {
+                    try { petArenaRepository.resumeCheckpoint(sessionId) } catch (_: Exception) {}
+                } else {
+                    processSessionAlarm(sessionId, skillDisplayName)
+                }
             } finally {
                 pending.finish()
                 if (wakeLock.isHeld) wakeLock.release()
@@ -121,6 +125,7 @@ class SessionAlarmReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        const val KEY_ARENA_RETRY = "arena_retry"
         const val KEY_SESSION_ID         = "session_id"
         const val KEY_SKILL_DISPLAY_NAME = "skill_display_name"
     }

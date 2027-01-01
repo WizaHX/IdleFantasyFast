@@ -180,11 +180,53 @@ class SessionRepository @Inject constructor(
             startElapsedMs       = SystemClock.elapsedRealtime() - (now - start),
             startBootCount       = currentBootCount(),
         )
+        if (workerSlot == PetArenaRepository.PET_ARENA_SLOT) {
+            coroutineContext[SessionBatch]?.arena?.let { page ->
+                check(page.current == null)
+                page.current = session
+                return session
+            }
+        }
         sessionDao.insert(session)
         if (playerMutexHeld) playerRepo.stampHeirloomMirrorTargetsUnlocked(session.sessionId, weaponSlot)
         else playerRepo.stampHeirloomMirrorTargets(session.sessionId, weaponSlot)
         scheduleAlarm(session.sessionId, session.endsAt, skillDisplayName)
         return session
+    }
+
+    /** Called under the player lock in the same transaction as the arena rewards. */
+    internal suspend fun saveArenaCheckpoint(page: ArenaCheckpoint) {
+        val old = page.initial
+        val next = page.current
+        if (old === next) return
+        if (old != null && old.sessionId == next?.sessionId) {
+            check(next.completed)
+            sessionDao.markCompleted(old.sessionId)
+            return
+        }
+        if (old != null) {
+            sessionDao.delete(old.sessionId)
+            playerRepo.updateFlagsAtomically { it.copy(heirloomMirrorTargets = it.heirloomMirrorTargets - old.sessionId) }
+        }
+        if (next != null) {
+            sessionDao.insert(next)
+            playerRepo.stampHeirloomMirrorTargetsUnlocked(next.sessionId, null)
+        }
+    }
+
+    // Arm before committing a completed intermediate fight. A rollback leaves
+    // an unknown session ID, which the receiver safely ignores.
+    internal fun scheduleArenaRetry(sessionId: String) {
+        scheduleAlarm(sessionId, System.currentTimeMillis() + 60_000L, "Pet Arena", arenaRetry = true)
+    }
+
+    /** Retire the previous alarm only after a successful commit. */
+    internal fun updateArenaAlarm(page: ArenaCheckpoint) {
+        if (page.initial === page.current) return
+        page.initial?.let { cancelAlarm(it.sessionId) }
+        page.current?.takeUnless { it.completed }?.let {
+            scheduleAlarm(it.sessionId, it.endsAt, "Pet Arena")
+        }
     }
 
     suspend fun markCompleted(sessionId: String) {
@@ -489,9 +531,13 @@ class SessionRepository @Inject constructor(
 
     // ------------------------------------------------------------------
 
-    private fun alarmIntent(sessionId: String, skillDisplayName: String): PendingIntent {
+    private fun alarmIntent(sessionId: String, skillDisplayName: String): PendingIntent =
+        alarmIntent(sessionId, skillDisplayName, arenaRetry = false)
+
+    private fun alarmIntent(sessionId: String, skillDisplayName: String, arenaRetry: Boolean): PendingIntent {
         val intent = Intent(context, SessionAlarmReceiver::class.java).apply {
             putExtra(SessionAlarmReceiver.KEY_SESSION_ID, sessionId)
+            putExtra(SessionAlarmReceiver.KEY_ARENA_RETRY, arenaRetry)
             putExtra(SessionAlarmReceiver.KEY_SKILL_DISPLAY_NAME, skillDisplayName)
         }
         return PendingIntent.getBroadcast(
@@ -512,9 +558,10 @@ class SessionRepository @Inject constructor(
         )
     }
 
-    private fun scheduleAlarm(sessionId: String, endsAt: Long, skillDisplayName: String) {
+    private fun scheduleAlarm(sessionId: String, endsAt: Long, skillDisplayName: String, arenaRetry: Boolean = false) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val pi = alarmIntent(sessionId, skillDisplayName)
+        val pi = if (arenaRetry) alarmIntent(sessionId, skillDisplayName, true)
+                 else alarmIntent(sessionId, skillDisplayName)
         try {
             am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, endsAt, pi)
         } catch (_: SecurityException) {

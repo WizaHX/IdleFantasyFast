@@ -1092,7 +1092,11 @@ fun HomeScreen(
             }
             // ── Pet Arena battle card ────────────────────────────────────
             val petArena by viewModel.petArenaSession.collectAsState()
-            petArena?.let { arena ->
+            val arenaCount by viewModel.arenaCatchUpCount.collectAsState()
+            if (arenaCount != null) {
+                Text(stringResource(R.string.pet_arena_catch_up_count, arenaCount ?: 0))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else petArena?.let { arena ->
                 if (!arena.completed) {
                     LaunchedEffect(arena.sessionId) {
                         val remaining = arena.endsAt - System.currentTimeMillis()

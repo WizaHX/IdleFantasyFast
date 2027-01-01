@@ -8,8 +8,12 @@ import com.fantasyidler.data.model.PlayerFlags
 import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.data.model.SkillSession
 import com.fantasyidler.simulator.PetBattle
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
@@ -128,8 +132,6 @@ class PetArenaRepository @Inject constructor(
         private const val TRAINER_PREFIX = "trainer:"
         private const val MINUTE_MS = 60_000L
         private const val ESTIMATE_RUNS = 5
-        /** Most fights one catch-up runs through, however long the app was away. */
-        private const val MAX_CATCH_UP = 500
 
         /** Ladder rule: a trainer can be challenged once every trainer before it is beaten. */
         fun trainerUnlocked(trainers: List<ArenaTrainer>, index: Int, badges: Set<String>): Boolean =
@@ -161,7 +163,27 @@ class PetArenaRepository @Inject constructor(
     /** Serialises start, collect and the queue hand-off so a double tap can neither start two battles nor pay one twice. */
     private val mutex = Mutex()
 
-    suspend fun activeSession(): SkillSession? = sessionRepo.getActiveWorkerSession(PET_ARENA_SLOT)
+    private val processed = MutableStateFlow<Int?>(null)
+    val catchUpCount = processed.asStateFlow()
+
+    suspend fun activeSession(): SkillSession? {
+        val page = coroutineContext[SessionBatch]?.arena
+        return if (page != null) page.current else sessionRepo.getActiveWorkerSession(PET_ARENA_SLOT)
+    }
+
+    private suspend fun <T> checkpoint(block: suspend () -> T): T {
+        if (!SESSION_BATCHING_ENABLED) return block()
+        lateinit var page: ArenaCheckpoint
+        val result = playerRepo.sessionBatch {
+            page = ArenaCheckpoint(activeSession())
+            checkNotNull(coroutineContext[SessionBatch]).arena = page
+            val value = block()
+            sessionRepo.saveArenaCheckpoint(page)
+            value
+        }
+        sessionRepo.updateArenaAlarm(page)
+        return result
+    }
 
     suspend fun queueState(): PetArenaQueueState = when {
         activeSession()?.completed == false        -> PetArenaQueueState.RUNNING
@@ -342,28 +364,69 @@ class PetArenaRepository @Inject constructor(
      * team couldn't fight tries again. True when a fight started.
      */
     suspend fun advanceQueue(retryPaused: Boolean = false): Boolean = mutex.withLock {
+        advanceLocked(retryPaused)
+    }
+
+    internal suspend fun resumeCheckpoint(sessionId: String) = mutex.withLock {
+        val session = activeSession() ?: return@withLock
+        if (session.sessionId != sessionId || !session.completed ||
+            queuedFights(playerRepo.getFlags()) == 0) return@withLock
+        // The delivered alarm was one-shot. Cover another interruption during retry.
+        sessionRepo.scheduleArenaRetry(sessionId)
+        advanceLocked(retryPaused = false)
+        Unit
+    }
+
+    private suspend fun advanceLocked(retryPaused: Boolean): Boolean {
         var started = false
         var retry = retryPaused
-        repeat(MAX_CATCH_UP) {
-            val now = System.currentTimeMillis()
-            val session = activeSession()
-            if (session != null && !session.completed) {
-                if (session.endsAt > now || !sessionRepo.hasTrustedClock(session)) return@withLock started
-                sessionRepo.markCompleted(session.sessionId)
-            }
-            if (session == null && !retry) return@withLock started
-            if (queuedFights(playerRepo.getFlags()) == 0) return@withLock started
-            val startAt = if (session != null) minOf(session.endsAt, now) else now
-            if (session != null) {
-                val fight = collectFinished() ?: return@withLock started
-                endRunOnLoss(fight)
-                playerRepo.updateFlagsAtomically { it.copy(petArenaBanked = it.petArenaBanked.addFight(fight)) }
-            }
-            if (!startNextQueued(startAt)) return@withLock started
-            started = true
-            retry = false
+        var total = 0
+        var expectedId: String? = null
+        val limit = if (SESSION_BATCHING_ENABLED) SESSION_BATCH_SIZE else 1
+        try {
+            do {
+                val before = System.nanoTime()
+                var count = 0
+                val more = checkpoint {
+                    // A save switch between commits can replace the entire arena slot.
+                    if (expectedId != null && activeSession()?.sessionId != expectedId) return@checkpoint false
+                    while (count < limit) {
+                        markIfExpired()
+                        val session = activeSession()
+                        if (session?.completed == false || (session == null && !retry)) return@checkpoint false
+                        if (queuedFights(playerRepo.getFlags()) == 0) return@checkpoint false
+                        val now = System.currentTimeMillis()
+                        val startAt = session?.endsAt?.coerceAtMost(now) ?: now
+                        if (session != null) {
+                            val fight = checkNotNull(collectFinished())
+                            endRunOnLoss(fight)
+                            playerRepo.updateFlagsAtomically { it.copy(petArenaBanked = it.petArenaBanked.addFight(fight)) }
+                        }
+                        if (!startNextQueued(startAt)) return@checkpoint false
+                        started = true
+                        retry = false
+                        count++
+                    }
+                    // Persist the next fight as completed if it already ended, but
+                    // leave its payout for the next checkpoint or the final Collect.
+                    markIfExpired()
+                    val next = checkNotNull(activeSession())
+                    expectedId = next.sessionId
+                    val pending = next.completed && queuedFights(playerRepo.getFlags()) > 0
+                    if (pending && SESSION_BATCHING_ENABLED) sessionRepo.scheduleArenaRetry(next.sessionId)
+                    pending
+                }
+                total += count
+                if (count > 0) android.util.Log.d("SessionBatch", "Pet Arena $count in ${(System.nanoTime() - before) / 1_000_000} ms")
+                if (more) {
+                    processed.value = total
+                    yield()
+                }
+            } while (more)
+            return started
+        } finally {
+            processed.value = null
         }
-        started
     }
 
     /**
@@ -401,14 +464,15 @@ class PetArenaRepository @Inject constructor(
 
     /** Marks a finished arena session complete if its alarm was missed (reboot, battery saver), then hands off to the queue. */
     suspend fun completeIfExpired(retryPausedQueue: Boolean = false) {
-        markIfExpired()
         advanceQueue(retryPausedQueue)
     }
 
     private suspend fun markIfExpired() {
         val session = activeSession() ?: return
         if (!session.completed && System.currentTimeMillis() >= session.endsAt && sessionRepo.hasTrustedClock(session)) {
-            sessionRepo.markCompleted(session.sessionId)
+            val page = coroutineContext[SessionBatch]?.arena
+            if (page == null) sessionRepo.markCompleted(session.sessionId)
+            else page.current = session.copy(completed = true)
         }
     }
 
@@ -417,17 +481,23 @@ class PetArenaRepository @Inject constructor(
      * collected in the background; a paused queue then gets another try. Null when nothing is ready.
      */
     suspend fun collect(): PetArenaCollectResult? = mutex.withLock {
-        markIfExpired()
-        val fight = collectFinished()
-        if (fight != null) endRunOnLoss(fight)
-        val banked = playerRepo.getFlags().petArenaBanked
-        if (fight == null && banked == null) return@withLock null
-        if (banked != null) playerRepo.updateFlagsAtomically { it.copy(petArenaBanked = null) }
-        startNextQueued()
-        when {
-            banked == null -> fight
-            fight == null  -> banked.toResult()
-            else           -> banked.addFight(fight).toResult()
+        // A tap can beat the alarm after a long absence. Spend that time first.
+        if (queuedFights(playerRepo.getFlags()) > 0) advanceLocked(retryPaused = false)
+        checkpoint {
+            markIfExpired()
+            val fight = collectFinished()
+            if (fight != null) endRunOnLoss(fight)
+            val banked = playerRepo.getFlags().petArenaBanked
+            if (fight == null && banked == null) return@checkpoint null
+            if (banked != null) playerRepo.updateFlagsAtomically { it.copy(petArenaBanked = null) }
+            // A live trainer may earn the badge required by the next entry.
+            // Don't evaluate that entry just because earlier rewards were claimed.
+            if (activeSession() == null) startNextQueued()
+            when {
+                banked == null -> fight
+                fight == null  -> banked.toResult()
+                else           -> banked.addFight(fight).toResult()
+            }
         }
     }
 
@@ -511,7 +581,9 @@ class PetArenaRepository @Inject constructor(
             ultimateWin = ultimate && wins > 0,
             newPet = petFound?.let { id -> id to (gameData.pets[id]?.boostPercent ?: 0) },
         )
-        sessionRepo.deleteSession(session.sessionId)
+        val page = coroutineContext[SessionBatch]?.arena
+        if (page == null) sessionRepo.deleteSession(session.sessionId)
+        else page.current = null
         return PetArenaCollectResult(
             wins = wins, wiped = frames.any { it.died }, trainerId = trainerId, badgeEarned = badge,
             items = items, coins = coins, levelChanges = changes, lootHalved = lootHalved, hpEnd = hpEnd,

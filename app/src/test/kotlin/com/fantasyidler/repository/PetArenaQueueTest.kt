@@ -1,12 +1,16 @@
 package com.fantasyidler.repository
 
+import android.app.AlarmManager
 import android.content.Context
+import com.fantasyidler.receiver.SessionAlarmReceiver
+import org.robolectric.Shadows.shadowOf
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.fantasyidler.data.db.AppDatabase
 import com.fantasyidler.data.model.OwnedPet
 import com.fantasyidler.data.model.PlayerFlags
+import com.fantasyidler.data.model.SessionFrame
 import com.fantasyidler.simulator.PetBattle
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -41,12 +45,13 @@ class PetArenaQueueTest {
         context = ApplicationProvider.getApplicationContext()
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
         val gameData = GameDataRepository(context, json)
+        val players = BatchPlayerDao(db.playerDao())
         playerRepo = PlayerRepository(
-            db.playerDao(), db.questProgressDao(), db.farmingPatchDao(), json,
+            players, db.questProgressDao(), db.farmingPatchDao(), json,
             DailyQuestRepository(gameData), WeeklyQuestRepository(gameData), BuffNotificationScheduler(context),
             gameData, BoostRepository(gameData), db,
         )
-        sessionRepo = SessionRepository(db.skillSessionDao(), context, json, gameData, db.playerDao(), playerRepo, StoryRepository(playerRepo))
+        sessionRepo = SessionRepository(db.skillSessionDao(), context, json, gameData, players, playerRepo, StoryRepository(playerRepo))
         arenaRepo = PetArenaRepository(playerRepo, sessionRepo, gameData, json)
     }
 
@@ -333,5 +338,158 @@ class PetArenaQueueTest {
         assertFalse(running.completed)
         assertEquals(firstEnd, running.startedAt)
         assertEquals(1, playerRepo.getFlags().petArenaBanked?.fights)
+    }
+
+    @Test
+    fun `1037 trainer fights checkpoint at 100 and pay first badge only once`() = runBlocking {
+        val initialXp = PetBattle.MAX_XP - 500000L
+        seed(inventory = """{"starfruit_treat":5000}""", autoFeed = true, xp = initialXp)
+        val coins = playerRepo.getOrCreatePlayer().coins
+        assertEquals(PetBattleStartResult.SUCCESS, arenaRepo.start(pip, count = 1037).result)
+        moveRunningFight(System.currentTimeMillis() - 1040 * hour)
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("CREATE TABLE arena_writes (flags TEXT)")
+        sql.execSQL("CREATE TRIGGER log_arena AFTER INSERT ON players BEGIN INSERT INTO arena_writes VALUES (NEW.flags); END")
+        assertTrue(arenaRepo.advanceQueue())
+        val checkpoints = mutableListOf<Int>()
+        sql.query("SELECT flags FROM arena_writes ORDER BY rowid").use { rows ->
+            while (rows.moveToNext()) checkpoints += json.decodeFromString<PlayerFlags>(rows.getString(0)).petArenaBanked!!.fights
+        }
+        assertEquals((100..1000 step 100).toList() + 1036, checkpoints)
+        assertTrue(arenaRepo.activeSession()!!.completed)
+        assertEquals(1036, playerRepo.getFlags().petArenaBanked?.fights)
+        val result = arenaRepo.collect()!!
+        assertEquals(1037, result.fights)
+        assertEquals(1037, result.wins)
+        assertEquals(listOf("pip"), result.badges)
+        val trainer = arenaRepo.arena.trainers.first { it.id == "pip" }
+        assertEquals(trainer.rewardItems, result.items)
+        assertEquals(coins + trainer.rewardCoins, playerRepo.getOrCreatePlayer().coins)
+        assertEquals(1037L, playerRepo.getFlags().petArenaWins)
+        val expectedXp = initialXp + 1037L * PetBattle.XP_PER_OPPONENT_LEVEL *
+            PetBattle.TRAINER_XP_MULTIPLIER * trainer.level * trainer.team.size
+        assertEquals(expectedXp, playerRepo.getOwnedPets().single().xp)
+        assertEquals(initialXp, result.levelChanges.single().oldXp)
+        assertEquals(expectedXp, result.levelChanges.single().newXp)
+        assertNull(arenaRepo.collect())
+        assertNull(arenaRepo.activeSession())
+        assertNull(arenaRepo.catchUpCount.value)
+    }
+
+    @Test
+    fun `retry alarm resumes an interrupted checkpoint once and ignores stale deliveries`() = runBlocking {
+        seed(inventory = """{"starfruit_treat":5000}""", autoFeed = true)
+        arenaRepo.start(pip, count = 202)
+        moveRunningFight(System.currentTimeMillis() - 203 * hour)
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("""CREATE TRIGGER interrupt_retry BEFORE INSERT ON players
+            WHEN instr(NEW.flags, '"pet_arena_banked":{"fights":200,') > 0
+            BEGIN SELECT RAISE(ABORT, 'arena interruption'); END""")
+        assertTrue(runCatching { arenaRepo.advanceQueue() }.isFailure)
+        sql.execSQL("DROP TRIGGER interrupt_retry")
+        val id = arenaRepo.activeSession()!!.sessionId
+        val alarms = shadowOf(context.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
+        fun retryIds() = alarms.scheduledAlarms.map { shadowOf(it.operation).savedIntent }
+            .filter { it.getBooleanExtra(SessionAlarmReceiver.KEY_ARENA_RETRY, false) }
+            .map { it.getStringExtra(SessionAlarmReceiver.KEY_SESSION_ID) }
+        assertTrue(id in retryIds())
+        assertEquals(100L, playerRepo.getFlags().petArenaWins)
+        arenaRepo.resumeCheckpoint("stale")
+        assertEquals(100L, playerRepo.getFlags().petArenaWins)
+        arenaRepo.resumeCheckpoint(id)
+        assertFalse(id in retryIds())
+        arenaRepo.resumeCheckpoint(id)
+        assertEquals(201L, playerRepo.getFlags().petArenaWins)
+        assertEquals(202, arenaRepo.collect()!!.fights)
+        assertEquals(202L, playerRepo.getFlags().petArenaWins)
+        assertNull(arenaRepo.collect())
+    }
+
+    @Test
+    fun `failed second commit restores fight and bank then collect resumes without double payout`() = runBlocking {
+        seed(inventory = """{"starfruit_treat":5000}""", autoFeed = true)
+        val before = playerRepo.getOrCreatePlayer().coins
+        arenaRepo.start(pip, count = 201)
+        moveRunningFight(System.currentTimeMillis() - 202 * hour)
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("""CREATE TRIGGER fail_second BEFORE INSERT ON players
+            WHEN instr(NEW.flags, '"pet_arena_banked":{"fights":200,') > 0
+            BEGIN SELECT RAISE(ABORT, 'arena interruption'); END""")
+        val failure = runCatching { arenaRepo.advanceQueue() }.exceptionOrNull()
+        assertTrue(failure.toString(), failure?.message?.contains("arena interruption") == true)
+        assertEquals(100L, playerRepo.getFlags().petArenaWins)
+        assertEquals(100, playerRepo.getFlags().petArenaBanked?.fights)
+        assertEquals(100, playerRepo.getFlags().petArenaRunLeft)
+        assertNotNull(arenaRepo.activeSession())
+        assertNull(arenaRepo.catchUpCount.value)
+        sql.execSQL("DROP TRIGGER fail_second")
+        val result = arenaRepo.collect()!!
+        assertEquals(201, result.fights)
+        assertEquals(201L, playerRepo.getFlags().petArenaWins)
+        assertEquals(listOf("pip"), result.badges)
+        assertEquals(before + result.coins, playerRepo.getOrCreatePlayer().coins)
+        assertNull(arenaRepo.collect())
+    }
+
+    @Test
+    fun `wild wipe banks half the loot but all XP before starting a queued fight`() = runBlocking {
+        seed(queue = listOf(pip), xp = 1000)
+        val coins = playerRepo.getOrCreatePlayer().coins
+        val frame = SessionFrame(1, 0, 0L, 0L, 1, 1,
+            items = mapOf("coins" to 19, "carrot_treat" to 7), died = true,
+            petXp = mapOf("rock_golem" to 50L))
+        sessionRepo.startWorkerSession(
+            PetArenaRepository.PET_ARENA_SLOT, PetArenaRepository.SKILL_NAME, zone,
+            json.encodeToString(listOf(frame)), hour, "Pet Arena", 1f,
+        )
+        finishRunning()
+        assertTrue(arenaRepo.advanceQueue())
+        val result = arenaRepo.collect()!!
+        assertTrue(result.lootHalved)
+        assertEquals(9L, result.coins)
+        assertEquals(coins + 9L, playerRepo.getOrCreatePlayer().coins)
+        assertEquals(3, playerRepo.getInventory()["carrot_treat"])
+        assertEquals(1050L, playerRepo.getOwnedPets().single().xp)
+        assertEquals(pip, arenaRepo.activeSession()!!.activityKey)
+        assertNull(arenaRepo.collect())
+    }
+
+    @Test
+    fun `Ultimate pet joins once and never enters inventory when already owned`() = runBlocking {
+        seed()
+        val ultimate = arenaRepo.arena.ultimate!!
+        val pet = ultimate.petDrop
+        val frame = SessionFrame(1, 0, 0L, 0L, 1, 1, kills = 1, items = mapOf(pet to 1))
+        repeat(2) {
+            sessionRepo.startWorkerSession(
+                PetArenaRepository.PET_ARENA_SLOT, PetArenaRepository.SKILL_NAME,
+                PetArenaRepository.ultimateKey(ultimate.id), json.encodeToString(listOf(frame)),
+                hour, "Pet Arena", 1f,
+            )
+            finishRunning()
+            val result = arenaRepo.collect()!!
+            assertTrue(result.ultimateWon)
+            assertEquals(pet, result.petFound)
+            assertTrue(pet !in result.items)
+            assertNull(arenaRepo.collect())
+        }
+        assertEquals(1, playerRepo.getOwnedPets().count { it.id == pet })
+        assertTrue(pet !in playerRepo.getInventory())
+        assertEquals(2, playerRepo.getFlags().petUltimateWins)
+    }
+
+    @Test
+    fun `collecting during a live trainer keeps the next badge gated fight queued`() = runBlocking {
+        val marla = PetArenaRepository.trainerKey("marla")
+        seed(queue = listOf(pip, marla))
+        arenaRepo.start(zone)
+        finishRunning()
+        assertEquals(1, arenaRepo.collect()!!.fights)
+        assertEquals(pip, arenaRepo.activeSession()!!.activityKey)
+        assertEquals(listOf(marla), playerRepo.getFlags().petArenaQueue)
+        finishRunning()
+        assertTrue(arenaRepo.advanceQueue())
+        assertEquals(marla, arenaRepo.activeSession()!!.activityKey)
+        assertEquals(setOf("pip"), playerRepo.getFlags().petBadges)
     }
 }
